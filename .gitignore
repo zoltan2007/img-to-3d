@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+outputs/
+*.log
+
+# 金鑰、權杖、密碼絕對不要提交（它們應該放在 %USERPROFILE%\.img-to-3d\，不是這個資料夾）
+hf_token.txt
+runpod_key.txt
+telegram.json
+password.txt
+settings.env
+known_hosts

@@ -1,0 +1,7 @@
+# 這些檔案會傳到 Linux 上執行：不管在哪個系統 checkout 都要是 LF
+*.sh text eol=lf
+*.py text eol=lf
+# PowerShell 5.1 讀中文要 UTF-8 BOM ＋ CRLF：照原樣保存，不要轉換
+*.ps1 -text
+*.jpg binary
+*.png binary
