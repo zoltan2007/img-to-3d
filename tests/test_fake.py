@@ -2765,10 +2765,10 @@ def test_jobs_restart_interrupted_and_rerun():
     assert j["status"] == "interrupted" and "沒有做完" in j["error"], j
     assert j["entries"] == ["whole"] and gone == ["half"], (j, gone)
     assert not m2.busy()
-    m2.start()
     new, ok = m2.rerun(job["id"])
     assert ok and new["id"] != job["id"] and new["extra"]["rerun_of"] == job["id"], new
     assert os.path.exists(new["args"]["image"]) and new["args"]["image"] != j["args"]["image"]
+    m2.start()          # 檢查完才開始做：做完就會刪掉輸入圖，機器忙的時候會比上面那行先跑完
     assert m2.wait(new["id"], 10)["status"] == "done"
     m2.stop()
     assert m2.rerun("nope")[0] is None
