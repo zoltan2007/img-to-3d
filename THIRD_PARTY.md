@@ -1,11 +1,12 @@
 # 第三方模型和函式庫的授權 / Third-party licences
 
-這個專案**不包含**下面任何一個模型或函式庫的程式碼和權重（除了下面「衍生的部分」提到的一小段）。
+這個專案**不包含**下面任何一個模型或函式庫的程式碼和權重（除了下面「衍生的部分」提到的一小段，和一個 MIT 授權的分類器檔案
+`pod/data/lbpcascade_animeface.xml`）。
 安裝腳本 `pod/setup.sh` 會在你的機器上，從原作者的 GitHub／Hugging Face／PyPI 下載它們，版本固定在特定的 commit 或版號。
 使用它們就要遵守它們各自的授權。這份清單是整理給你參考的，**不是法律意見**；要商用之前請讀原文。
 
 None of the models, weights or libraries below is included in this repository (apart from the small derived part noted at
-the end). `pod/setup.sh` downloads them from their authors at pinned versions, and each comes with its own licence. This
+the end and one MIT cascade file, `pod/data/lbpcascade_animeface.xml`). `pod/setup.sh` downloads them from their authors at pinned versions, and each comes with its own licence. This
 list is a convenience, not legal advice.
 
 ## 3D 生成模型
@@ -26,6 +27,7 @@ list is a convenience, not legal advice.
 | BiRefNet | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) | 去背 | MIT | 用官方的 `trust_remote_code` 載入方式，程式和權重下載一次後固定版本 |
 | RMBG-1.4 | `briaai/RMBG-1.4` | 去背（BiRefNet 沒裝或失敗時） | bria RMBG-1.4 授權 | **非商業** |
 | Real-ESRGAN | [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | 主體太小時放大 | BSD-3-Clause | 權重核對 SHA-256 |
+| lbpcascade_animeface | [nagadomi/lbpcascade_animeface](https://github.com/nagadomi/lbpcascade_animeface) | 在照片上找公仔的臉（臉多試幾次） | MIT | 這個檔案**有**放在儲存庫裡（`pod/data/`，授權寫在檔案開頭） |
 | DINOv2 large | `facebook/dinov2-large` | UltraShape 讀圖 | Apache-2.0 | — |
 | DINOv3 | `facebook/dinov3-vitl16-pretrain-lvd1689m` | TRELLIS.2 讀圖 | Meta DINOv3 授權 | 需要同意條款 |
 

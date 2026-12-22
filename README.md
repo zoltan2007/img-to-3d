@@ -149,10 +149,11 @@ Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論�
 - **資料**：商業團隊整理了大量（包括很多公仔、角色的）3D 資料，這個沒辦法用程式補。
 
 這一輪做的：**臉部修平**（把刻出來的凹痕填平，只動你點的範圍）、**換個種子再精修**、二次精修前說明「照片裡主體有多大」（照片太小是最便宜就能改善的地方）。
+第七輪加了**臉多試幾次**：同一個形狀精修 2–4 次、只把頭並排給你挑，再做成完整的一件（還沒在真的顯卡上跑過，時間是估的；見 [操作手冊](docs/manual.md)）。
 另一個邊角比較銳利的精修模型（Direct3D-V3）和「只給看的上色」要先在顯卡上試過（`docs/spec-round6.md` §8）才會決定做不做。
 **這些都不會讓模型變聰明**，背面一樣是猜的。
 
-更細的設計紀錄在 [docs/](docs/)（英文）：`spec.md`、`spec-tier2.md`、`spec-round4.md`、`spec-jobs.md`、`spec-round5.md`、`spec-round6.md`，每份最上面列了實作跟設計不同的地方。
+更細的設計紀錄在 [docs/](docs/)（英文）：`spec.md`、`spec-tier2.md`、`spec-round4.md`、`spec-jobs.md`、`spec-round5.md`、`spec-round6.md`、`spec-round7.md`，每份最上面列了實作跟設計不同的地方。
 
 ## 環境與裝置需求
 
@@ -248,8 +249,8 @@ Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論�
 pod/            在伺服器上跑的全部程式（網頁 app.py、背景工作 jobs.py、顯卡排程 gpu_arbiter.py、
                 前處理 preprocess.py、列印整理 printprep.py、評分 score.py、自動優化 autoopt.py、臉部修平 facefix.py、
                 各模型的背景程式 worker_*.py、安裝 setup.sh／install.sh、自我檢查 doctor.py …）
-tests/          tests/test_fake.py：不需要顯卡的測試（125 個）
-tools/          tools/check-ps.ps1（檢查 PowerShell 腳本）、tools/r5/、tools/r6/（上顯卡的實驗腳本）
+tests/          tests/test_fake.py：不需要顯卡的測試（140 個）
+tools/          tools/check-ps.ps1（檢查 PowerShell 腳本）、tools/r5/、tools/r6/、tools/r7/（上顯卡的實驗腳本）
 docs/           使用手冊 manual.md、設計紀錄 spec*.md、實測數字 gpu-results-*.md
 start.ps1       Windows：上傳、安裝、啟動
 fetch.ps1       Windows：下載作品庫或紀錄包
@@ -263,7 +264,7 @@ fetch.ps1       Windows：下載作品庫或紀錄包
 python -m venv venv && venv/bin/pip install "gradio==5.50.0" trimesh "numpy<2" scipy scikit-image opencv-python-headless \
     pymeshlab pymeshfix "manifold3d==3.5.4" pillow torch
 # 版本最好跟 pod/setup.sh 的 pins-a.txt 一樣（有一個測試會比對）；Linux 上 pymeshlab 要 libOpenGL.so.0（apt-get install libopengl0）
-venv/bin/python tests/test_fake.py        # 125 個測試，約 9 分鐘；不會連任何外部服務
+venv/bin/python tests/test_fake.py        # 140 個測試，約 9 分鐘；不會連任何外部服務
 ```
 
 改了 `pod/` 之後請跑完測試，並用手機尺寸實際點過一次假模式的網頁。
