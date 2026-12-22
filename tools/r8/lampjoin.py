@@ -28,7 +28,7 @@ for i in range(-9, 10):
         a, b = j * pitch * np.sqrt(3) / 2, (i + (j % 2) / 2) * pitch
         if np.hypot(a, b) < rad - pitch * .62: holes.append(pr.translate([a, b, 0]))
 V = mf.Manifold.batch_boolean(holes, mf.OpType.Add).transform(M4[:3]); v0 = Lp.volume(); Lp = Lp - V; print("cells", len(holes), "pitch px %.1f" % pitch, "carved", round(v0 - Lp.volume()))
-rod = [(CUT - 14, cp[1] + 1, cp[2], 17.0)]                                    # thicker rod up to the first knob: the lamp's own is only 1.2 mm at 150 mm
+e0 = ring(R, CUT - 22); e0 = (e0.min(0) + e0.max(0)) / 2; e1_ = ring(R, CUT - 4); e1_ = (e1_.min(0) + e1_.max(0)) / 2; rod = [(CUT - 22, e0[1], e0[2], 16.0), (CUT - 2, (e1_[1] + cp[1]) / 2, (e1_[2] + cp[2]) / 2, 16.5)]                                    # thicker rod up to the first knob: the lamp's own is only 1.2 mm at 150 mm
 for x in (985, 1005, 1025, 1045): g = ring(Lp, x); g = g[g[:, 1] < 300]; g = (g.min(0) + g.max(0)) / 2; rod.append((x, g[1], g[2], float(np.interp(x, [950, 1045], [17, 14.6]))))
 balls = [mf.Manifold.sphere(q[3], 64).translate([float(c) for c in q[:3]]) for q in rod]; sleeve = mf.Manifold.batch_boolean([mf.Manifold.batch_hull([p_, q_]) for p_, q_ in zip(balls, balls[1:])], mf.OpType.Add); print("rod", np.round(rod, 1).tolist())
 ov = (R ^ Lp); print("lamp inside the body px3", [(round(o.volume()), np.round(o.bounding_box()).tolist()) for o in ov.decompose() if o.volume() > 50][:8])

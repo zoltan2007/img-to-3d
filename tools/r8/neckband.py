@@ -19,7 +19,12 @@ for y in Y:
 V = np.vstack(rings + [[[nc[0], lo[1] + Y[0] * s[1], nc[2]], [nc[0], lo[1] + Y[-1] * s[1], nc[2]]]]); f = []; m = len(Y); i = np.arange(n); j = (i + 1) % n
 for q in range(m - 1): f += [np.c_[q * n + i, q * n + j, (q + 1) * n + j], np.c_[q * n + i, (q + 1) * n + j, (q + 1) * n + i]]
 f += [np.c_[np.full(n, m * n), j, i], np.c_[np.full(n, m * n + 1), (m - 1) * n + i, (m - 1) * n + j]]; f = np.vstack(f); B = man(V, f); B = B if B.volume() > 0 else man(V, f[:, ::-1]); print(B.status(), B.volume()); O = M + B
-g = O.to_mesh(); o = trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3] @ Rt, g.tri_verts, process=False); o.export(sys.argv[3]); print(len(o.faces), "watertight", o.is_watertight, round(time.time() - t0), "s")
+g = O.to_mesh(); q = trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], g.tri_verts, process=False)
+import scipy.sparse as sp                                                                           # the body's saw-tooth collar edge: relax the back just below the rim
+vv = np.asarray(q.vertices, float); yy_ = (vv[:, 1] - lo[1]) / s[1]; st = lambda x: np.clip(x, 0, 1) ** 2 * (3 - 2 * np.clip(x, 0, 1)); wt = st((.047 - yy_) / .012) * st((yy_ + .30) / .06) * st((nc[2] - vv[:, 2]) / (.25 * W)) * st((1.35 * W - np.abs(vv[:, 0] - nc[0])) / (.3 * W)); E = q.edges_unique; E = E[(wt[E] > 0).any(1)]; A_ = sp.coo_matrix((np.ones(2 * len(E)), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), (len(vv), len(vv))).tocsr(); dg = np.maximum(1, np.asarray(A_.sum(1))); v0 = vv.copy()
+for i_ in range(24):
+    for f_ in (.55, -.57): vv += f_ * wt[:, None] * ((A_ @ vv) / dg - vv)
+print("relaxed", int((wt > 0).sum()), "largest shift / W %.3f" % (np.linalg.norm(vv - v0, axis=1).max() / W)); o = trimesh.Trimesh(vv @ Rt, q.faces, process=False); o.export(sys.argv[3]); print(len(o.faces), "watertight", o.is_watertight, round(time.time() - t0), "s")
 Z = 600; im = Image.new("RGB", (Z * 4, Z * 2)); vv = o.vertices @ Rt.T; kk = (np.abs(vv - nc) < [3 * W, 1.0 * s[1], 3 * W]).all(1); o2 = trimesh.Trimesh(o.vertices, o.faces[kk[o.faces].all(1)], process=False); c0 = (nc + [0, .04 * s[1], 0]) @ Rt; J2 = trimesh.Trimesh(J.vertices, J.faces[k[J.faces].all(1)], process=False)
 for q, (az, el) in enumerate(((180, 5), (140, 15), (220, 15), (180, -20), (0, 10), (45, 10), (-45, 10), (90, 5))): im.paste(render.render_view(o2, az=az, el=el, size=Z, ss=2, frame=(c0, W * (.95 if q < 4 else 1.4))), (q % 4 * Z, q // 4 * Z))
 im.save("out7/neckband.jpg", quality=90)

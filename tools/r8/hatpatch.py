@@ -11,7 +11,7 @@ def man(v, f): q = mf.Mesh(np.asarray(v, np.float32), np.asarray(f, np.uint32));
 def curve(p, n=160): p = np.array(p, float); t = np.r_[0, np.cumsum(np.hypot(*np.diff(p, axis=0).T))]; return CubicSpline(t, p)(np.linspace(0, t[-1], n))
 # patch / known: in the frame turned by th degrees about the vertical axis (so the hat side faces the viewer); hole / laces / fray: photo px, carried over to that frame
 SPOTS = [dict(th=55, o=(34, 44), wh=(100, 88), edge=[(48, 101.5), (58, 98), (100, 82), (126, 76)], known=[[(48, 56), (70, 48), (128, 48), (130, 74), (122, 77), (108, 73), (97, 71.5), (80, 72.5), (68, 73), (62, 76), (60, 86), (57, 95), (57, 101), (50, 102), (48, 90)]],
-              patch=[(52, 96), (53, 80), (57, 67), (68, 57), (98, 57), (112, 64), (127, 73), (122, 81), (107, 90), (95, 100), (85, 108.5), (76, 113), (67, 113.5), (58, 109), (52, 102)],
+              patch=[(58.5, 98), (55, 89), (54, 80), (57, 67), (68, 57), (98, 57), (112, 64), (127, 73), (122, 81), (107, 90), (95, 100), (85, 108.5), (76, 113), (68, 113.5), (62, 107)], soften=((60.5, 105, -10), 13, 2.4),
               hole=[(55, 76), (62, 69.5), (72, 66), (73, 75), (71.5, 85), (72, 94), (62, 100.5), (54, 107), (49.5, 109.5), (48.5, 105), (52.5, 99), (53, 90), (52.5, 82)],
               laces=[([(53.5, 83.5), (60, 78), (71, 70)], 3.0), ([(53, 91.5), (61, 85.5), (72.5, 78.5)], 4.4), ([(52, 101), (61, 97), (72, 92)], 3.8), ([(50, 108), (58, 102.5), (71, 94)], 2.8)],
               fray=[([(77, 60), (68, 64), (59, 69), (53.5, 75), (50.5, 82), (50.5, 90), (50, 97), (47.8, 103), (47.8, 107), (49.5, 111)], 4.6), ([(76, 62), (75.5, 68), (75, 77), (73.5, 86), (74, 93)], 3.8)]),
@@ -21,6 +21,17 @@ SPOTS = [dict(th=55, o=(34, 44), wh=(100, 88), edge=[(48, 101.5), (58, 98), (100
               laces=[([(90, 75), (97, 80), (105, 87)], 3.0), ([(94, 72), (105, 77), (116, 85)], 4.0), ([(101, 68.5), (111, 73.5), (120, 80)], 3.6), ([(110, 67), (116, 70), (121, 74)], 2.8)],
               fray=[([(80, 79), (88, 73.5), (97, 68), (106, 64), (115, 63), (122, 67)], 3.6), ([(123, 68), (125.5, 75), (123, 83), (116, 89.5), (106, 90.5)], 4.0)])]
 P0 = P
+def soften(M, c, rad, sg, h=.22):
+    """Round every sharp edge inside a small ball: voxels, blur, surface again; the ball's outside is untouched."""
+    from skimage import measure
+    n_ = int(2 * (rad + 4) / h); c = np.array(c, float); o0 = c - (rad + 4); L = M ^ mf.Manifold.cube([n_ * h] * 3).translate(o0.tolist()); V = np.zeros((n_, n_, n_), np.float32)
+    for k_ in range(n_):
+        im_ = np.zeros((n_, n_), np.uint8); q_ = [np.round((np.asarray(a_) - o0[:2]) / h * 16 - 8).astype(np.int32) for a_ in L.slice(o0[2] + (k_ + .5) * h).to_polygons()]
+        if q_: cv2.fillPoly(im_, q_, 1, shift=4)
+        V[k_] = im_
+    ax_ = (np.arange(n_) + .5) * h - (rad + 4); rr_ = np.sqrt(ax_[:, None, None] ** 2 + ax_[None, :, None] ** 2 + ax_[None, None, :] ** 2) / rad; G_ = nd.gaussian_filter(V, .4 / h, mode="nearest")
+    for s_, a_ in ((sg * .4, .92), (sg * .7, .78), (sg, .62)): w_ = np.clip((a_ - rr_) / .16, 0, 1); G_ = G_ * (1 - w_) + nd.gaussian_filter(V, s_ / h, mode="nearest") * w_                     # fades out towards the ball's surface
+    G_ = np.pad(G_, 1); v_, f_, _, _ = measure.marching_cubes(G_, .5); v_ = (v_[:, ::-1] - .5) * h + o0; B_ = man(v_, f_); B_ = B_ if B_.volume() > 0 else man(v_, f_[:, ::-1]); ball = mf.Manifold.sphere(rad, 96).translate(c.tolist()); print("soften", B_.status(), "volume", round((M ^ ball).volume()), "->", round((B_ ^ ball).volume())); return (M - ball) + (B_ ^ ball)
 out = man(P, flip(m.faces))
 for e in SPOTS:
     t_ = np.radians(e["th"]); Rt = np.array([[np.cos(t_), 0, np.sin(t_)], [0, 1, 0], [-np.sin(t_), 0, np.cos(t_)]]); P = P0 @ Rt.T; out = out.transform(np.c_[Rt, np.zeros(3)])
@@ -52,9 +63,15 @@ for e in SPOTS:
     vi = np.arange(X.size).reshape(X.shape); q0, q1, q2, q3 = vi[:-1, :-1].ravel(), vi[:-1, 1:].ravel(), vi[1:, 1:].ravel(), vi[1:, :-1].ravel(); top = np.r_[np.c_[q0, q1, q2], np.c_[q0, q2, q3]]; N = vi.size; rim = np.r_[vi[0, :-1], vi[:-1, -1], vi[-1, :0:-1], vi[:0:-1, 0]]; rn = np.roll(rim, -1)
     def slab(z0, z1): v = np.r_[np.c_[X.ravel(), Y.ravel(), z1.ravel()], np.c_[X.ravel(), Y.ravel(), z0.ravel()]]; f = np.r_[top, top[:, ::-1] + N, np.c_[rn, rim, rim + N], np.c_[rn, rim + N, rn + N]]; s = man(v, f); return s if s.volume() > 0 else man(v, f[:, ::-1])
     def prism(mask): cs = [cv2.approxPolyDP(q_, .1 * S, True)[:, 0] for q_ in cv2.findContours(mask.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)[0]]; return mf.Manifold.extrude(mf.CrossSection([((q_ + .5) / S + (ox, oy)).tolist() for q_ in cs if len(q_) > 2], mf.FillRule.EvenOdd), 600).translate([0, 0, -300])
-    pr = prism(patch); out = (out - (slab(Ht, np.maximum(Ht, Tb) + 45) ^ pr)) + (slab(Ht - 26, Ht) ^ pr); out = out.transform(np.c_[Rt.T, np.zeros(3)]); print("spot", e["o"], "surface z", np.percentile(Ht[patch], [2, 50, 98]).round(), out.status(), round(time.time() - t0), "s")
-ps = sorted(out.decompose(), key=lambda s: -s.volume()); print("pieces", [round(p.volume(), 1) for p in ps[:4]]); G = ps[0].to_mesh(); o = trimesh.Trimesh((np.asarray(G.vert_properties)[:, :3] - b) @ iJ.T, flip(G.tri_verts), process=False); o.export(sys.argv[2]); print(len(o.faces), "watertight", o.is_watertight, round(time.time() - t0), "s")
-C = lambda x, y, z: (np.array([x, y, z]) - b) @ iJ.T; Z = 640; im = Image.new("RGB", (Z * 3, Z * 2))
+    pr = prism(patch); out = (out - (slab(Ht, np.maximum(Ht, Tb) + 45) ^ pr)) + (slab(Ht - 26, Ht) ^ pr)
+    if e.get("soften"): out = soften(out, *e["soften"])
+    out = out.transform(np.c_[Rt.T, np.zeros(3)]); print("spot", e["o"], "surface z", np.percentile(Ht[patch], [2, 50, 98]).round(), out.status(), round(time.time() - t0), "s")
+ps = sorted(out.decompose(), key=lambda s: -s.volume()); print("pieces", [round(p.volume(), 1) for p in ps[:4]]); G = ps[0].to_mesh(); o = trimesh.Trimesh((np.asarray(G.vert_properties)[:, :3] - b) @ iJ.T, flip(G.tri_verts), process=False); o.export(sys.argv[2]); C = lambda x, y, z: (np.array([x, y, z]) - b) @ iJ.T; print(len(o.faces), "watertight", o.is_watertight, round(time.time() - t0), "s")
+if len(sys.argv) > 3:                                                                               # quick look at the corner only
+    k_ = (np.abs((o.vertices @ J.T + b) - [50, 105, 20]) < 45).all(1); o2 = trimesh.Trimesh(o.vertices, o.faces[k_[o.faces].all(1)], process=False); im = Image.new("RGB", (1500, 500))
+    for i, (az, el) in enumerate(((0, 0), (-35, 0), (-60, -15))): im.paste(render.render_view(o2, az=az, el=el, size=500, ss=2, frame=(C(52, 104, 20), 20 / u)), (i * 500, 0))
+    im.save("out7/hatcorner.jpg"); sys.exit()
+Z = 640; im = Image.new("RGB", (Z * 3, Z * 2))
 near = (P0[:, 1] < 0) ; o2 = trimesh.Trimesh(o.vertices, o.faces[((o.vertices @ J.T + b)[:, 1] < 150)[o.faces].all(1)], process=False)
 for i, (az, el, x, y, z, hh) in enumerate(((0, 0, 60, 92, 40, 44), (-45, 10, 50, 92, 40, 50), (-90, 0, 50, 92, 10, 70), (0, 0, 212, 76, 40, 42), (45, 10, 220, 76, 20, 50), (90, 0, 220, 80, 0, 70))): im.paste(render.render_view(o2, az=az, el=el, size=Z, ss=2, frame=(C(x, y, z), hh / u)), (i % 3 * Z, i // 3 * Z))
 im.save("out7/hatpatch.jpg", quality=90); print(round(time.time() - t0), "s")
