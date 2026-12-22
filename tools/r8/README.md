@@ -21,6 +21,14 @@ sharpen a wrong shape. More refinement seeds (round 7) cannot fix that.
 | back and side views drawn by an image model (a guess, not the real object) | `backview.py` (GPU) |
 | photo + drawn views → multi-view generator | `mvgen.py` (GPU) |
 | front half of one head + back half of another: distance-field blend, then exact meshes outside the transition | `fuse.py`, `fuse2.py` |
+| eyes as smooth curves drawn over the photo (not traced pixels); the skin around them is flattened first, hair is left alone | `eyes2.py` (replaces the eye part of `relief.py`) |
+| place any other part (lamp, trouser leg) from where its crop was in the photo | `partfit.py` |
+| swap a prop: old one off, new one on the boom, regular pattern (honeycomb) cut as geometry | `lampjoin.py` |
+| cloth: keep the body's shape, take the folds from the separate part, threads / hem / seam / weave from the photo | `legrelief.py` |
 
 Seen on the one test figure: refinement makes hair crisp but puts small features (mouth, emblem, one eye) in the wrong
 place in all three refined heads looked at. Hence `patchwork.py`: the face never comes from the refiner.
+
+Two more things seen there: the old lamp was never connected to its boom (a separate piece that only looked attached), so
+count the connected pieces before calling a model printable; and the trouser leg generated on its own merged both legs into
+one lump, so it was used only as a source of front folds, not as a replacement.
