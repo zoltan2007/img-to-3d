@@ -39,3 +39,7 @@ watertight) was gone and the outline score fell to 66.8. After repairing part by
 
 FIG, seed 45: first pass 208 s, second pass 642 s including repair and report; 798,244 faces, watertight, 2 parts, outline
 96.2 → 96.6, drift 0.00 %, peak 15.0 GB allocated.
+
+A second run with the setting that had failed before (seed 47, painted-out photo) came out clean (drift 0.00 %, 627 s), so
+**the automatic retry has not fired on a real GPU yet**; it is covered by the fake-mode test only. The shipped guard was run
+on the real meshes above and sorted all six correctly (three rejected, three accepted).
