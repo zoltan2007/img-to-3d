@@ -7,6 +7,7 @@
   thin_overlay(mesh_mm, pts, path) 列印分析：斜前方 3/4 圖上，太薄的地方畫紅點（被擋住的不畫）
   detail_sheet(mesh, path, view)   第五輪：細節圖（左：正面；右：上面 45 % 放大 2.2 倍），用完整的網格
   compare_strip(paths, out)        第五輪：幾張細節圖的放大那一半排成一排（越做越細的比較）
+  closeup(mesh, view, centre)      第六輪：以模型上的一點為中心放大（臉部修平前後）
 
 模型座標跟 GLB 一樣是 Y 朝上、正面朝 +Z（哪邊是「正面」各模型不一定，縮圖只是方便認）。
 三角形依螢幕上的大小分組，一組一組用 numpy 算重心座標，所以 5 萬面大約 0.2–0.5 秒。
@@ -43,6 +44,8 @@ def _raster(sv, faces, size, with_depth=False):
     cx, cy = x[:, 2], y[:, 2]
     area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
     ok = (np.abs(area) > 1e-9) & (x1 >= x0) & (y1 >= y0)
+    # 整個在畫面外的三角形不畫（放大的細節圖／臉部修平的前後圖：不然被夾到邊上的那些要白算好幾秒；結果完全一樣）
+    ok &= (x.max(1) >= 0) & (x.min(1) <= size) & (y.max(1) >= 0) & (y.min(1) <= size)
     span = np.maximum(x1 - x0, y1 - y0) + 1
     depth = np.full(size * size, -np.inf)
     fid = np.full(size * size, -1, dtype=np.int64)
@@ -242,20 +245,38 @@ DETAIL_ZOOM = 2.2         # 右半邊放大幾倍
 DETAIL_TOP = 0.45         # 放大外框最上面的幾成（頭通常在上面）
 
 
-def detail_sheet(mesh, path, view=None, size=768):
-    """JPEG，寬 2×size、高 size：左 = 正面（方向用評分找到的 az／el，沒有就 0／10），
-    右 = 外框上面 45 % 放大 2.2 倍（頭在上面）。圖裡不寫字（Pillow 內建字型沒有中文）。回傳檔名。"""
-    import os
+def _view_angles(view):
     view = view or {}
-    az, el = float(view.get("az", 0.0) or 0.0), float(view.get("el", 10.0) if view.get("el") is not None else 10.0)
+    return float(view.get("az", 0.0) or 0.0), float(view.get("el", 10.0) if view.get("el") is not None else 10.0)
+
+
+def closeup(mesh, view, centre, zoom=5.0, size=640):
+    """第六輪：以模型上的 centre（模型座標）為中心放大 zoom 倍的正面圖（方向 = view 的 az／el）。回傳 PIL 圖。"""
+    az, el = _view_angles(view)
+    v = np.asarray(mesh.vertices, dtype=np.float64)
+    project, _c, _r, _R = _camera(v, az, el, size)
+    sx, sy = project(np.asarray(centre, dtype=np.float64).reshape(1, 3))[0][:2]
+    ss = 1 if len(mesh.faces) > 300000 else 2
+    return render_view(mesh, az, el, size, ss=ss, zoom=(sx / size, sy / size, float(zoom)))
+
+
+def detail_sheet(mesh, path, view=None, size=768, centre=None):
+    """JPEG，寬 2×size、高 size：左 = 正面（方向用評分找到的 az／el，沒有就 0／10），
+    右 = 外框上面 45 % 放大 2.2 倍（頭在上面）；給了 centre（第六輪：臉部修平點的地方，模型座標）→ 右邊改成以那一點為中心放大。
+    圖裡不寫字（Pillow 內建字型沒有中文）。回傳檔名。"""
+    import os
+    az, el = _view_angles(view)
     big = len(mesh.faces) > 300000
     ss = 1 if big else 2                        # 很大的網格不超取樣（不然要十幾秒）
     left = render_view(mesh, az, el, size, ss=ss)
     v = np.asarray(mesh.vertices, dtype=np.float64)
-    lo, hi = v.min(0), v.max(0)
-    top = v[v[:, 1] >= hi[1] - DETAIL_TOP * (hi[1] - lo[1])]
     project, _c, _r, _R = _camera(v, az, el, size)
-    sp = project(top if len(top) else v)
+    if centre is not None:
+        sp = project(np.asarray(centre, dtype=np.float64).reshape(1, 3))
+    else:
+        lo, hi = v.min(0), v.max(0)
+        top = v[v[:, 1] >= hi[1] - DETAIL_TOP * (hi[1] - lo[1])]
+        sp = project(top if len(top) else v)
     cx = (sp[:, 0].min() + sp[:, 0].max()) / 2.0 / size
     cy = (sp[:, 1].min() + sp[:, 1].max()) / 2.0 / size
     right = render_view(mesh, az, el, size, ss=ss, zoom=(cx, cy, DETAIL_ZOOM))
