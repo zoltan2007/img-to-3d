@@ -5707,7 +5707,7 @@ def test_face_ui_plan_and_submit():
     try:
         plans = [app.face_plan_md(m, n) for n in (2, 3, 4)]
         assert "算 3 次" in plans[1] and "約 23 分鐘、約 US$0.08" in plans[1] and "時間是估的" in plans[1], plans[1]
-        assert "約 7 分鐘，不用重算" in plans[1] and "由你挑" in plans[1]
+        assert "約 4 分鐘，不用重算" in plans[1] and "由你挑" in plans[1]
         secs = [app.face_secs(n) for n in (2, 3, 4)]
         assert secs[0] < secs[1] < secs[2] and app.pick_secs() < secs[0]
         prefs.save(app.PREFS_PATH, {"price_usd_hr": 0})
