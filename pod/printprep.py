@@ -190,10 +190,7 @@ def _holes(m):
     return m, {"watertight": bool(m.is_watertight)}
 
 
-def _meshfix(m):
-    pmf = _lib("pymeshfix")
-    if pmf is None:
-        return m, {"skipped": "沒有安裝 pymeshfix"}
+def _meshfix_one(m, pmf):
     mf = pmf.MeshFix(np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces, dtype=np.int32))
     mf.repair(joincomp=False, remove_smallest_components=False)
     v = getattr(mf, "points", None)
@@ -203,7 +200,28 @@ def _meshfix(m):
     out = _tm(v, f)
     if len(out.faces) == 0:
         raise RuntimeError("MeshFix 傳回空的網格")
-    return out, {"faces_after": int(len(out.faces))}
+    return out
+
+
+def _meshfix(m):
+    """一塊一塊修：本來就封閉的不動，只修有破洞的。
+    整個一起丟給 MeshFix 的話，就算 remove_smallest_components=False，遇到自己穿過自己的面它還是只留最大的一塊
+    （2026-12-22 實機：公仔旁邊沒連在一起的燈，佔主體 18 % 的表面積、本身完好，整個不見而且沒有任何提示）。"""
+    pmf = _lib("pymeshfix")
+    if pmf is None:
+        return m, {"skipped": "沒有安裝 pymeshfix"}
+    parts = m.split(only_watertight=False)
+    if len(parts) <= 1:
+        out = _meshfix_one(m, pmf)
+        return out, {"faces_after": int(len(out.faces))}
+    done, fixed = [], 0
+    for p in parts:
+        if not p.is_watertight:
+            p = _meshfix_one(p, pmf)
+            fixed += 1
+        done.append(p)
+    out = trimesh.util.concatenate(done)
+    return out, {"faces_after": int(len(out.faces)), "parts": len(parts), "parts_fixed": fixed}
 
 
 def _union(m):

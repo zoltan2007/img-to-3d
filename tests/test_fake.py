@@ -1611,6 +1611,44 @@ def app_refine_min():
     return app.REFINE_MIN_GB
 
 
+def test_meshfix_keeps_separate_parts():
+    """實機（2026-12-22）：MeshFix 只留最大的一塊，沒連在一起的燈不見了。要一塊一塊修，完好的不動。"""
+    import printprep as pp
+    import trimesh
+
+    class OnlyBiggest(object):                 # 跟實機看到的一樣：丟進去幾塊都只還最大的一塊、補好
+        class MeshFix(object):
+            calls = 0
+
+            def __init__(self, v, f):
+                self.m = trimesh.Trimesh(v, f, process=False)
+
+            def repair(self, **_k):
+                OnlyBiggest.MeshFix.calls += 1
+                big = max(self.m.split(only_watertight=False), key=lambda p: p.area)
+                hull = big.convex_hull
+                self.points, self.faces = hull.vertices, hull.faces
+
+    body = trimesh.creation.icosphere(3, 1.0)
+    body.update_faces(np.arange(len(body.faces)) >= 6)          # 主體有破洞
+    body.remove_unreferenced_vertices()
+    lamp = trimesh.creation.icosphere(3, 0.4)
+    lamp.apply_translation([2.0, 0, 0])
+    m = trimesh.util.concatenate([body, lamp])
+    old = pp._lib
+    pp._lib = lambda name: OnlyBiggest if name == "pymeshfix" else old(name)
+    try:
+        out, info = pp._meshfix(m)
+    finally:
+        pp._lib = old
+    assert len(out.split(only_watertight=False)) == 2 and out.is_watertight, info
+    assert abs(out.extents[0] - m.extents[0]) < 0.02, "燈還在，外框不能縮"
+    assert info["parts"] == 2 and info["parts_fixed"] == 1 and OnlyBiggest.MeshFix.calls == 1, info
+    # 真的 pymeshfix 走完整個流程：兩塊都在、封閉
+    fixed, rep = pp.repair(m, log=lambda *a: None)
+    assert fixed.is_watertight and len(fixed.split(only_watertight=False)) == 2, rep
+
+
 def test_ram_limit_is_the_containers():
     """實機（2026-11-30）：/proc/meminfo 說 131 GB（整台主機），容器的 cgroup 上限只有 31 GB。要用小的那個。"""
     import platform_info as pi
