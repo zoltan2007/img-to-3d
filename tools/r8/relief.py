@@ -4,7 +4,7 @@ import sys, time; sys.path.insert(0, "/workspace/img-to-3d")
 import numpy as np, trimesh, render, score, cv2
 from PIL import Image
 from scipy import ndimage as nd
-src, out = sys.argv[1:3]; G = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0; t0 = time.time(); FINE = .45
+src, out = sys.argv[1:3]; G = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0; t0 = time.time(); FINE = .45; EYE = float(sys.argv[4]) if len(sys.argv) > 4 else .5     # EYE: depth of eyes, lashes and mouth line
 K = 4; rgba = Image.open("out7/figh-in.png").convert("RGBA"); W, H = rgba.size; Z = np.load("out7/masks.npz")
 a = np.array(rgba.resize((W * K, H * K), Image.LANCZOS))[..., :3]; hsv = cv2.cvtColor(a, cv2.COLOR_RGB2HSV); V = hsv[..., 2].astype(float); S = hsv[..., 1].astype(float)
 yy, xx = np.mgrid[:H * K, :W * K].astype(float); hmap = np.zeros(V.shape)
@@ -16,7 +16,7 @@ for i in range(1, n + 1):
     glint = np.hypot((xx - cx + r * .42) / r, (yy - cy + rv * .42) / rv) < .2
     hmap[iris] = -1.3; hmap[ring] = -2.2; hmap[pupil & ~lash] = -2.8; hmap[glint] = .4; print("eye", round(cx / K, 1), round(cy / K, 1), "r", round(r / K, 1))
 hmap[lash] = 1.5; hmap[Z["mouth"]] = -.9; hmap[Z["cross"]] = 3.0
-hmap = cv2.GaussianBlur(hmap, (0, 0), 1.3)
+hmap = cv2.GaussianBlur(np.where(Z["cross"], 0, hmap * EYE), (0, 0), 1.8) + cv2.GaussianBlur(np.where(Z["cross"], hmap, 0), (0, 0), 1.3)
 m = trimesh.load(src, force="mesh", process=False); m = trimesh.Trimesh(m.vertices, m.faces, process=True); v = np.asarray(m.vertices, float); f = np.asarray(m.faces)
 if True:                                                                   # photo camera
     A = trimesh.load("out7/figh-hunyuan21-46-1.glb", force="mesh", process=False); fr = score.photo_frame(rgba); av, af = score._light(np.asarray(A.vertices, float), np.asarray(A.faces), score.LIGHT_FACES)
@@ -33,7 +33,7 @@ def split(v, f, want, longest):
         q = f[code == two][:, r]; e = m_[code == two][:, r]; out += [np.c_[e[:, 0], q[:, 1], e[:, 1]], np.c_[q[:, 0], e[:, 0], q[:, 2]], np.c_[e[:, 0], e[:, 1], q[:, 2]]]
     q, e = f[code == 7], m_[code == 7]; out += [np.c_[q[:, 0], e[:, 0], e[:, 2]], np.c_[e[:, 0], q[:, 1], e[:, 1]], np.c_[e[:, 2], e[:, 1], q[:, 2]], e]
     return v, np.vstack(out)
-near = cv2.dilate((np.abs(hmap) > .02).astype(np.uint8), np.ones((13, 13), np.uint8)).astype(float); zf = cam(v)[:, 2]
+near = cv2.dilate((np.abs(hmap) > .01).astype(np.uint8), np.ones((13, 13), np.uint8)).astype(float); zf = cam(v)[:, 2]
 for _ in range(6):
     p = cam(v); want = (nd.map_coordinates(near, [p[:, 1] * K, p[:, 0] * K], order=0, mode="constant") > 0) & (p[:, 2] > np.median(zf)); n0 = len(f); v, f = split(v, f, want, FINE / u)
     if len(f) == n0: break
@@ -43,10 +43,10 @@ N = 3; sv = np.c_[p[:, 0] * N, p[:, 1] * N, p[:, 2]]; fid, depth = render._raste
 ix = np.clip(sv[:, :2].astype(int), 0, max(W, H) * N - 1); dz = depth[ix[:, 1], ix[:, 0]] - p[:, 2]; vis = (dz < 1.5) & (fid[ix[:, 1], ix[:, 0]] >= 0) & ((np.asarray(m.vertex_normals) @ view) > .15)
 eyes = (p[:, 0] > 100) & (p[:, 0] < 206) & (p[:, 1] > 138) & (p[:, 1] < 186)          # around the eyes: only the face itself, not hair in front of it
 for lo, hi in ((100, 160), (160, 206)):
-    g = eyes & vis & (p[:, 0] > lo) & (p[:, 0] <= hi) & (nd.map_coordinates((hmap < -.3).astype(float), [p[:, 1] * K, p[:, 0] * K], order=0) > 0)
+    g = eyes & vis & (p[:, 0] > lo) & (p[:, 0] <= hi) & (nd.map_coordinates((hmap < -.3 * EYE).astype(float), [p[:, 1] * K, p[:, 0] * K], order=0) > 0)
     if g.any(): vis &= ~(eyes & (p[:, 0] > lo) & (p[:, 0] <= hi) & (p[:, 2] > np.median(p[g, 2]) + 7))
 hv = nd.map_coordinates(hmap, [p[:, 1] * K, p[:, 0] * K], order=1, mode="constant") * vis
 print("moved", int((np.abs(hv) > .05).sum()), "of", len(v), "px per unit", round(u, 1)); v2 = v + view[None] * (hv * G / u)[:, None]; o = trimesh.Trimesh(v2, f, process=False); o.export(out); print("watertight", o.is_watertight, round(time.time() - t0), "s")
 Q = 760; cc = np.array([.05, -.17, .3]); im = Image.new("RGB", (Q * 3, Q)); b = v.mean(0)
 for i, (mm, az, fr_) in enumerate(((m, 0, (cc, .5)), (o, 0, (cc, .5)), (o, 12, (o.bounds.mean(0), 1.05)))): im.paste(render.render_view(mm, az=az, el=0, size=Q, ss=2, frame=fr_), (i * Q, 0))
-im.save("out7/relief.jpg", quality=90)
+im.save(out + ".jpg", quality=90)

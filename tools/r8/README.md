@@ -13,3 +13,13 @@ sharpen a wrong shape. More refinement seeds (round 7) cannot fix that.
 | face and hair of one head + hat of another | `mixhat.py`, `simil.py` (back to the generator's frame for refinement) |
 | paint in the photo (iris, lashes, emblem) → shallow relief on the front surface | `masks.py`, `relief.py` |
 | simplify a refined mesh | `simp.py` |
+| flat back of the head → round (before the hat goes on) | `skull.py` |
+| dent in the hat → filled towards its convex hull, outline in the photo unchanged | `hatfill.py` |
+| the refiner scales and shifts its output by a few percent: register it back | `icp.py` |
+| hair from the refined head, face and hat from the unrefined one | `patchwork.py` |
+| ledge between the new neck and the body's collar | `collar.py` |
+| back and side views drawn by an image model (a guess, not the real object) | `backview.py` (GPU) |
+| photo + drawn views → multi-view generator | `mvgen.py` (GPU) |
+
+Seen on the one test figure: refinement makes hair crisp but puts small features (mouth, emblem, one eye) in the wrong
+place in all three refined heads looked at. Hence `patchwork.py`: the face never comes from the refiner.
