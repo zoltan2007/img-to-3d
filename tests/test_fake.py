@@ -4428,6 +4428,419 @@ def test_doctor_refine_rows():
     assert not rows["ultrashape UltraShapePipeline.__call__"][0]
 
 
+# ───────────────────────── 第六輪：臉部修平、換個種子再精修、照片大小、抹平彩繪 ─────────────────────────
+
+def _r6_head(R=10.0, sub=6):
+    """合成的頭（spec-round6 §5.1 的原型）：半徑 10 mm、鼻子凸 1.5 mm、兩圈 0.4 mm 的溝（畫的眼睛被刻出來）、
+    瞳孔 0.3 mm 的坑、嘴巴 0.8 mm 的洞。回傳 (網格, 量測函式)。"""
+    import trimesh
+    m = trimesh.creation.icosphere(subdivisions=sub, radius=R)
+    v = m.vertices.copy()
+    n0 = v / np.linalg.norm(v, axis=1, keepdims=True)
+
+    def ang(p):
+        p = np.asarray(p, float)
+        p = p / np.linalg.norm(p)
+        return R * np.arccos(np.clip(n0 @ p, -1, 1))
+    h = 1.5 * np.exp(-(ang([0, -0.15, 1]) / 1.6) ** 2)
+    for sx in (-1, 1):
+        d = ang([0.38 * sx, 0.25, 1])
+        h -= 0.40 * np.exp(-((d - 2.0) / 0.30) ** 2) + 0.30 * np.exp(-(d / 0.6) ** 2)
+    h -= 0.80 * np.exp(-(ang([0, -0.50, 1]) / 0.45) ** 2)
+    mesh = trimesh.Trimesh(v + n0 * h[:, None], m.faces, process=False)
+
+    def facts(V, ref=None):
+        """量溝、鼻子、嘴巴的高度。哪一點是哪裡用 ref（同一個順序的原本頂點；預設 = V 自己）的方向決定，
+        所以頂點被推動之後還是量同一批點。只看頭（離中心 13 mm 以內）。"""
+        V = np.asarray(V, float)
+        ref = V if ref is None else np.asarray(ref, float)
+        head = np.linalg.norm(ref, axis=1) < 1.3 * R
+        V, ref = V[head], ref[head]
+        nv = ref / np.linalg.norm(ref, axis=1, keepdims=True)
+
+        def a2(p):
+            p = np.asarray(p, float)
+            p = p / np.linalg.norm(p)
+            return R * np.arccos(np.clip(nv @ p, -1, 1))
+        r = np.linalg.norm(V, axis=1) - R
+        ring = np.abs(a2([0.38, 0.25, 1]) - 2.0) < 0.15
+        return {"ring": float(r[ring].min()), "nose": float(r[a2([0, -0.15, 1]) < 0.3].max()),
+                "mouth": float(r[a2([0, -0.50, 1]) < 0.15].min())}
+    return mesh, facts
+
+
+def test_facefix_pick_and_relax():
+    """第六輪 A1（facefix.py）：點正面圖 → 最前面的那一點；點背景 → None。只填凹痕：眼睛的溝填掉 7 成以上、
+    鼻子幾乎不動、範圍外的點完全不動、還是封閉的；整個磨平會把鼻子壓平（兩種方式真的不一樣）；
+    只動點的那一塊（另一個重疊的球不動）；範圍太大 → 請縮小；面反了也是填（不是削）。"""
+    import trimesh
+    import facefix
+    import render
+    sph = trimesh.creation.icosphere(subdivisions=5, radius=1.0)
+    edge = float(sph.edges_unique_length.mean())
+    pt, vd = facefix.pick_point(sph, 0, 0, 512, 256, 256)
+    assert np.linalg.norm(pt - [0, 0, 1]) <= edge * 1.01 and np.allclose(vd, [0, 0, 1]), (pt, vd)
+    pt, vd = facefix.pick_point(sph, 90, 0, 512, 256, 256)
+    assert pt[0] > 0.99, "從右邊看（az 90）→ +X 那一極"
+    assert facefix.pick_point(sph, 0, 0, 512, 4, 4) is None, "點到角落（背景）"
+    head, facts = _r6_head()
+    f0 = facts(head.vertices)
+    c, vd = facefix.pick_point(head, 0, 0, 768, 384, 384)
+    radius = 10.0          # 整張臉在內圈（全力的那 6 成）裡
+    nv, st = facefix.relax(head, c, radius, vd, "fill", facefix.ROUNDS["normal"])
+    f1 = facts(nv, head.vertices)
+    assert f1["ring"] > f0["ring"] * 0.3 and f1["mouth"] > f0["mouth"] * 0.3, (f0, f1)
+    assert abs(f1["nose"] - f0["nose"]) < 0.02 * f0["nose"], (f0, f1)
+    out = np.linalg.norm(head.vertices - c, axis=1) > radius
+    assert np.array_equal(nv[out], np.asarray(head.vertices)[out]), "範圍外的點一個都不能動"
+    assert st["moved"] > 100 and 0 < st["max"] < 1.0 and st["k"] >= 2 and st["roi_verts"] > st["moved"], st
+    assert trimesh.Trimesh(nv, head.faces, process=False).is_watertight
+    sm, _st = facefix.relax(head, c, radius, vd, "smooth", facefix.ROUNDS["normal"])
+    assert facts(sm, head.vertices)["nose"] < 0.5 * f0["nose"], "整個磨平：鼻子會被壓平"
+    # 面反了（法線朝內）：自動翻回來，還是填
+    inv = trimesh.Trimesh(head.vertices, head.faces[:, ::-1], process=False)
+    nv2, st2 = facefix.relax(inv, c, radius, vd, "fill", facefix.ROUNDS["normal"])
+    assert st2["flipped"] and facts(nv2, head.vertices)["ring"] > f0["ring"] * 0.3
+    # 沒有凹痕（光滑的球）→ 動 0 個、原封不動
+    nv3, st3 = facefix.relax(sph, [0, 0, 1], 0.3, [0, 0, 1], "fill", 8)
+    assert st3["moved"] == 0 and np.array_equal(nv3, sph.vertices)
+    # 只動點的那一塊：另一個（沒連在一起的）球跟範圍重疊，也有凹痕，不能被動到
+    other = head.copy()
+    other.apply_translation([0, 0, 2 * 10.0 + 4.0])           # 擋在臉前面（像手）
+    both = trimesh.util.concatenate([head, other])
+    act, w = facefix.region(both, c, radius * 1.2, vd)
+    assert len(act) and act.max() < len(head.vertices), "範圍只在點的那一塊"
+    nv4, _ = facefix.relax(both, c, radius * 1.2, vd, "fill", 8)
+    assert np.array_equal(nv4[len(head.vertices):], np.asarray(other.vertices))
+    # 範圍太大
+    old = facefix.ROI_MAX
+    facefix.ROI_MAX = 500
+    try:
+        facefix.relax(head, c, radius, vd)
+        raise AssertionError("範圍太大要擋")
+    except facefix.FacefixError as e:
+        assert "範圍太大，縮小一點" in str(e)
+    finally:
+        facefix.ROI_MAX = old
+    # 範圍的圈：畫在點的地方
+    im = render.render_view(head, 0, 0, 256)
+    ov = np.asarray(facefix.ring_overlay(im, head, 0, 0, c, radius)).astype(int)
+    red = (ov[..., 0] > 180) & (ov[..., 1] < 80) & (ov[..., 2] < 80)
+    ys, xs = np.nonzero(red)
+    assert red.sum() > 50 and abs(xs.mean() - 128) < 8 and abs(ys.mean() - 128) < 8, (red.sum(), xs.mean(), ys.mean())
+    assert 2.0 <= facefix.closeup_zoom(head, radius) <= 8.0
+    cn = facefix.normalise_centre(head, c)
+    assert np.allclose(facefix.denormalise_centre(head, cn), c)
+
+
+def test_closeup_and_detail_centre():
+    """第六輪：render.closeup（以一點為中心放大）；detail_sheet(centre=…) 的右半邊放大那一點，不是頭頂。"""
+    import render
+    head, _f = _r6_head(sub=4)
+    im = render.closeup(head, {"az": 0, "el": 0}, [0, 0, 10.0], zoom=5.0, size=200)
+    a = np.asarray(im.convert("L")).astype(float)
+    assert im.size == (200, 200) and (a < render.BG[0] - 20).mean() > 0.9, "放大五倍：整個畫面都是臉"
+    p0, p1 = os.path.join(TMP, "r6det0.jpg"), os.path.join(TMP, "r6det1.jpg")
+    render.detail_sheet(head, p0, {"az": 0, "el": 0}, size=200)
+    render.detail_sheet(head, p1, {"az": 0, "el": 0}, size=200, centre=[0, -6.0, 8.0])
+    s0, s1 = np.asarray(Image.open(p0).convert("L")), np.asarray(Image.open(p1).convert("L"))
+    assert s0.shape == s1.shape == (200, 400)
+    assert np.array_equal(s0[:, :180], s1[:, :180]), "左半邊一樣"
+    assert np.abs(s0[:, 220:].astype(int) - s1[:, 220:].astype(int)).mean() > 2, "右半邊放大的地方不一樣"
+
+
+def _r6_figure(head):
+    """頭＋身體（分開的兩塊、都封閉）：最長邊約 70 mm，範圍 10 % ≈ 7 mm（跟原型一樣）。"""
+    import trimesh
+    body = trimesh.creation.box(extents=[18.0, 48.0, 12.0])
+    body.apply_translation([0, -10.5 - 24.0, 0])
+    return trimesh.util.concatenate([head, body])
+
+
+def _ff_entry(app, mesh, name, preset="fine", photo=True):
+    """把一個網格直接存成作品庫的一筆（單張、Hunyuan3D-2.1），評分的方向固定成正面（az 0、el 10）。"""
+    d, meta = app.new_entry("single", "hunyuan21", None)
+    if photo:
+        import render
+        render_photo = render.render_view(mesh, 0, 10, 300)
+        a = np.asarray(render_photo.convert("L")) < render.BG[0] - 8
+        im = render_photo.convert("RGBA")
+        im.putalpha(Image.fromarray((a * 255).astype(np.uint8)))
+        im.save(os.path.join(d, "cutout.png"))
+        im.convert("RGB").save(os.path.join(d, "input.png"))
+    meta["params"] = {"seed": 7, "preset": preset, "faces": 0, "faces_ui": 0}
+    app.write_outputs(d, meta, mesh, app.print_opts(80, True, 0), 1.0, {"stages": {}})
+    store.update_meta(app.OUT_DIR, meta["id"], score={"view": {"az": 0.0, "el": 10.0}, "total": 80.0, "sil": 80.0})
+    return meta["id"]
+
+
+def _ff_tap(app, gid, p3=(0.0, 0.0, 10.0)):
+    """3D 的一點 → 768 px 正面圖上的位置（跟 app 一樣用手機預覽／主網格的相機）。"""
+    import render
+    d, meta, _ = app._detail(gid)
+    v = app._facefix_view(meta)
+    cam = app._ff_camera_mesh(d, meta)
+    project = render._camera(np.asarray(cam.vertices), v["az"], v["el"], app.FACEFIX_FRONT)[0]
+    x, y = project(np.asarray([p3], float))[0][:2]
+    return [float(x), float(y)]
+
+
+def test_facefix_app_and_jobs():
+    """第六輪 A1（app）：正面圖（存起來）→ 點臉 → 範圍預覽 → 背景工作 facefix → 同一組的新一筆（fixed_from）、
+    原本那筆不動（只記 facefix_last）、STL 重新產生而且跟原本不一樣、前後比較圖、細節圖放大點的地方；
+    沒有要填的 → 不存新的；點到背景 → 中文提示；作品庫（gfacefix）→ 新的一筆被選起來；生成紀錄重跑；草稿不行。"""
+    import gradio as gr
+    import facefix
+    app = _job_app("r6ff", secs=0.02)
+    head, facts = _r6_head(sub=6)
+    fig = _r6_figure(head)
+    gid = _ff_entry(app, fig, "head")
+    d0 = store.entry_dir(app.OUT_DIR, gid)
+    m0 = store.read_meta(d0)
+    assert app.can_facefix(m0)[0]
+    front = app.facefix_front(gid)
+    assert front and front.endswith("facefix-front.jpg") and Image.open(front).size == (768, 768)
+    assert app.facefix_front(gid) == front
+    tap = _ff_tap(app, gid)
+    ov = app.facefix_preview(gid, tap, 7)
+    assert ov.size == (768, 768)
+    try:
+        app.facefix_preview(gid, [3, 3], 7)
+        raise AssertionError("點到背景要擋")
+    except gr.Error as e:
+        assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
+    ex = app.entry_extras(gid)
+    assert len(ex) == 15 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
+    stl0 = open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read()
+    out = app.submit_facefix(gid, tap, 15, "normal", "fill", 80, None)
+    assert len(out) == 16
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j["kind"] == "facefix" and j["slot"] == "single" and j["status"] == "done", j.get("error")
+    nid = j["entries"][0]
+    dn = store.entry_dir(app.OUT_DIR, nid)
+    mn = store.read_meta(dn)
+    assert mn["fixed_from"] == gid and mn["group"] == (m0["group"] or gid) and mn["params"]["preset"] == "fine"
+    ff = mn["facefix"]
+    print("臉部修平各階段（秒）：%s，總共 %s" % (mn["metrics"]["stages_s"], ff.get("secs_total")))
+    assert ff["from"] == gid and ff["mode"] == "fill" and ff["strength"] == "normal" and ff["radius_pct"] == 15
+    assert ff["stats"]["moved"] > 100 and 0 < ff["stats"]["max_mm"] < 5 and not ff["repaired"], ff
+    assert mn["files"]["facefix_compare"] and os.path.exists(os.path.join(dn, "facefix-compare.jpg"))
+    assert not os.path.exists(os.path.join(dn, "facefix-before.jpg"))
+    assert mn["result"]["watertight"] and mn["files"]["detail"]
+    stl1 = open(os.path.join(dn, mn["files"]["stl"][0]), "rb").read()
+    assert stl1 != stl0, "STL 要重新產生"
+    import trimesh
+    g1 = trimesh.load(os.path.join(dn, mn["files"]["glb"]), force="mesh", process=False)
+    g0 = trimesh.load(os.path.join(d0, m0["files"]["glb"]), force="mesh", process=False)
+    assert len(g1.vertices) == len(g0.vertices), "沒有修補（原本就封閉）：同一組頂點"
+    fa, fb = facts(g0.vertices), facts(g1.vertices, g0.vertices)
+    assert fb["ring"] > fa["ring"] * 0.3 and fb["mouth"] > fa["mouth"] * 0.3, ("真的填了", fa, fb)
+    assert abs(fb["nose"] - fa["nose"]) < 0.02 * fa["nose"], (fa, fb)
+    body = g0.vertices[:, 1] < -12
+    assert body.any() and np.array_equal(g1.vertices[body], g0.vertices[body]), "身體不動"
+    m0b = store.read_meta(d0)
+    assert m0b["facefix_last"]["gid"] == nid and m0b["files"] == m0["files"] and m0b["params"] == m0["params"]
+    assert open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read() == stl0, "原本那筆不動"
+    assert "修平 · " in app.caption(mn) and "臉部修平自" in app.detail_md(mn)
+    rs = app.render_single()
+    assert rs[10] == nid and "臉部修平" in rs[2], rs[10]
+    ex = app.entry_extras(nid)
+    assert not ex[9]["visible"] and ex[10]["value"].endswith("facefix-compare.jpg"), ex[9]
+    assert "動了" in app.detail_md(mn) and "範圍 15 %" in app.facefix_md_line(mn)
+    ex0 = app.entry_extras(gid)
+    assert ex0[10]["visible"] and nid in ex0[9]["value"], "原本那筆：指到修平的那件、看得到前後比較"
+    # 細節圖：放大點的地方（跟一般的「頭頂」不一樣）
+    import render
+    assert app.detail_centre(mn, g1) is not None and app.detail_centre(m0b, g1) is None
+    # 沒有要填的（光滑的球）→ 不存新的
+    ball = _ff_entry(app, trimesh.creation.icosphere(subdivisions=5, radius=10.0), "ball")
+    n_before = len(store.list_entries(app.OUT_DIR))
+    try:
+        app.face_fix(ball, _ff_tap(app, ball), 7, "normal", "fill", 80)
+        raise AssertionError("沒有凹痕要擋")
+    except gr.Error as e:
+        assert app.FACEFIX_NOTHING in str(e.message if hasattr(e, "message") else e)
+    try:
+        app.face_fix(ball, [2, 2], 7, "normal", "fill", 80)
+        raise AssertionError("點到背景要擋")
+    except gr.Error as e:
+        assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
+    assert len(store.list_entries(app.OUT_DIR)) == n_before
+    # 作品庫（gfacefix）：整個磨平、強
+    app.submit_gfacefix(gid, tap, 12, "strong", "smooth", 80)
+    j2 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j2["kind"] == "gfacefix" and j2["status"] == "done", j2.get("error")
+    g = app.render_gallery("x", "all", False, 60, None, None)
+    assert g[5] == j2["entries"][0] and "臉部修平做好了" in g[8], (g[5], g[8])
+    m2 = store.read_meta(store.entry_dir(app.OUT_DIR, j2["entries"][0]))
+    assert m2["facefix"]["mode"] == "smooth" and m2["facefix"]["stats"]["rounds"] == facefix.ROUNDS["strong"]
+    # 生成紀錄：重跑 → 再一筆
+    app.history_cmd("rerun:%s|1" % j["id"])
+    j3 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j3["kind"] == "facefix" and j3["status"] == "done" and j3["entries"] and j3["entries"][0] != nid
+    # 修平過的那筆還可以再修平；草稿不行；沒點就按 → 中文
+    assert app.can_facefix(mn)[0]
+    assert not app.can_facefix(dict(m0, params={"preset": "draft"}))[0]
+    try:
+        app.submit_facefix(gid, None, 7, "normal", "fill", 80, None)
+        raise AssertionError("沒點要擋")
+    except gr.Error as e:
+        assert "點一下臉" in str(e.message if hasattr(e, "message") else e)
+    assert "facefix-front.jpg" in app.ZIP_SKIP
+
+
+def test_reroll_ultra():
+    """第六輪 A2：超細那筆的「換個種子再精修一次」→ 精修前那一筆用 種子 + 1 再精修（第三筆、同一組）；
+    超細那筆本身還是不能再精修（A3）；精修前那筆刪掉 → 不顯示。"""
+    import gradio as gr
+    app = _ultra_app("r6reroll")
+    gid = _ultra_src(app, faces=30000)
+    _v, _f, _i, u1, _vd = app.refine_ultra(gid, 80, None)
+    mu = store.read_meta(store.entry_dir(app.OUT_DIR, u1))
+    assert mu["params"]["seed"] == 44 and mu["ultra"]["engine"] == "ultrashape" and not mu["ultra"]["reroll"]
+    assert not app.can_ultra(mu)[0] and app.can_reroll(mu)[0]
+    ex = app.entry_extras(u1)
+    assert ex[11]["visible"] and app.REROLL_LINE in ex[12]["value"], ex[12]
+    assert not app.entry_extras(gid)[11]["visible"], "精修前那筆沒有這個鈕"
+    out = app.submit_reroll(u1, 80, None)
+    assert len(out) == 16
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j["kind"] == "ultra" and j["status"] == "done" and j["args"]["gid"] == gid and j["args"]["seed"] == 45, \
+        (j.get("error"), j["args"])
+    assert j["title"].startswith("換個種子再精修")
+    u2 = j["entries"][0]
+    m2 = store.read_meta(store.entry_dir(app.OUT_DIR, u2))
+    assert m2["refined_from"] == gid and m2["params"]["seed"] == 45 and m2["params"]["seed_from"] == 44
+    assert m2["ultra"]["reroll"] and "換了種子（45）" in app.ultra_md_line(m2)
+    group = [e for e in store.list_entries(app.OUT_DIR) if e.get("group") == (mu["group"])]
+    assert len({e["id"] for e in group} | {gid}) >= 3, "三件都在同一組"
+    # 作品庫：從第二件再換 → 種子 46
+    app.submit_greroll(u2, 80)
+    j2 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j2["kind"] == "gultra" and j2["status"] == "done" and j2["args"]["seed"] == 46, j2.get("error")
+    try:
+        app.submit_reroll(gid, 80, None)
+        raise AssertionError("精修前那筆不能換種子")
+    except gr.Error as e:
+        assert "只有二次精修" in str(e.message if hasattr(e, "message") else e)
+    try:
+        app.refine_ultra(gid, 80, None, engine="nope")
+        raise AssertionError("沒有的引擎")
+    except gr.Error as e:
+        assert "精修引擎" in str(e.message if hasattr(e, "message") else e)
+    # 精修前那筆刪掉 → 不能換種子
+    store.delete_entry(app.OUT_DIR, gid)
+    assert not app.can_reroll(mu)[0] and not app.entry_extras(u1)[11]["visible"]
+
+
+def test_refine_subject_px_line():
+    """第六輪 A4：二次精修的說明多一句「精修會用到照片的多少」：主體 ≥ 870 px 不說；600–869 說照片再大一點；
+    < 600 再加「偏小，臉容易做成凹痕」。"""
+    app = _ultra_app("r6px")
+    assert app.subject_px_line(900) == "" and app.subject_px_line(None) == ""
+    s = app.subject_px_line(700)
+    assert "700 px" in s and "870 px" in s and "偏小" not in s
+    assert "偏小" in app.subject_px_line(500)
+    gid = _ultra_src(app, faces=30000)
+    d = store.entry_dir(app.OUT_DIR, gid)
+    meta = store.read_meta(d)
+    for side, want in ((1000, None), (700, "700 px"), (400, "偏小")):
+        im = Image.new("RGBA", (side + 40, side + 40), (0, 0, 0, 0))
+        im.paste((200, 100, 50, 255), (20, 20, 20 + side, 20 + side // 2))
+        im.save(os.path.join(d, "cutout.png"))
+        assert app.subject_px(d) == side
+        plan = app.ultra_plan_md(meta)
+        if want is None:
+            assert "精修模型最多用到" not in plan, plan
+        else:
+            assert want in plan and "精修模型最多用到 870 px" in plan, plan
+
+
+def _r6_face_img(w=200, h=200):
+    """合成的臉：膚色的圓、兩個深色的眼睛、一張嘴、上面一排瀏海（碰到框的上緣）、外面透明。"""
+    from PIL import ImageDraw
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    skin, dark = (236, 200, 170, 255), (40, 30, 30, 255)
+    d.ellipse([10, 10, w - 10, h - 10], fill=skin)
+    d.ellipse([60, 80, 80, 100], fill=dark)
+    d.ellipse([120, 80, 140, 100], fill=dark)
+    d.rectangle([80, 140, 120, 148], fill=(150, 40, 50, 255))
+    d.rectangle([0, 0, w, 40], fill=(60, 40, 20, 255))        # 瀏海：碰到框的上緣
+    return im, skin
+
+
+def test_flatten_paint():
+    """第六輪 A5：preprocess.flatten_paint：眼睛、嘴巴換成膚色（ΔE 6 以內），碰到框邊的瀏海不動；
+    整片都是皮膚 → 原樣＋原因；開關打開時，精修拿到的是 cutout-refine.png、評分還是用 cutout.png。"""
+    import cv2
+    import preprocess as prep
+    im, skin = _r6_face_img()
+    box = (0, 0, 200, 200)
+    out, frac, why = prep.flatten_paint(im, box)
+    assert not why and 0 < frac < 0.5, (frac, why)
+    a = np.asarray(out)
+
+    def lab(rgb):          # OpenCV 的 8 位元 Lab → CIE Lab（L 0–100、a／b 以 0 為中心）
+        L8, a8, b8 = cv2.cvtColor(np.uint8([[rgb[:3]]]), cv2.COLOR_RGB2LAB)[0, 0].astype(float)
+        return np.array([L8 * 100 / 255, a8 - 128, b8 - 128])
+    ref = lab(skin)
+    for (x, y) in ((70, 90), (130, 90), (100, 144)):
+        de = np.linalg.norm(lab(a[y, x]) - ref)
+        assert de < 6, (x, y, a[y, x], de)
+    assert tuple(a[5, 100][:3]) == (60, 40, 20), "瀏海碰到框邊，不是被皮膚包住的，不能動"
+    assert np.array_equal(a[..., 3], np.asarray(im)[..., 3]), "透明度不變"
+    plain = Image.new("RGBA", (120, 120), skin)
+    o2, f2, why2 = prep.flatten_paint(plain, (0, 0, 120, 120))
+    assert f2 == 0 and why2 and np.array_equal(np.asarray(o2), np.asarray(plain))
+    # app：開關打開 → 精修收到抹平的那張
+    app = _ultra_app("r6flat")
+    gid = _ultra_src(app, faces=30000)
+    d = store.entry_dir(app.OUT_DIR, gid)
+    big = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+    big.paste(im, (100, 100))
+    big.save(os.path.join(d, "cutout.png"))
+    seen = []
+    orig = app._run_refiner
+
+    def spy(mesh_path, cut, *a, **k):
+        seen.append(cut)
+        return orig(mesh_path, cut, *a, **k)
+    app._run_refiner = spy
+    old = app.FLATTEN_PAINT_ON
+    try:
+        assert app.entry_extras(gid)[13]["visible"] is False, "開關關著：看不到勾選"
+        app.FLATTEN_PAINT_ON = True
+        assert app.entry_extras(gid)[13]["visible"] is True
+        strip, md = app.flatten_preview(gid, [200, 190], 30)
+        assert strip.size == (516, 256) and "抹掉" in md, md
+        app.submit_ultra(gid, 80, None, True, [200, 190], 30)
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+        assert j["status"] == "done" and "抹平" in j["title"], j.get("error")
+        nid = j["entries"][0]
+        dn = store.entry_dir(app.OUT_DIR, nid)
+        mn = store.read_meta(dn)
+        assert seen[-1] == os.path.join(dn, "cutout-refine.png"), seen
+        assert mn["ultra"]["image"] == "flattened" and mn["files"]["refine_input"] == "cutout-refine.png"
+        assert np.array_equal(np.asarray(Image.open(os.path.join(dn, "cutout.png"))), np.asarray(big)), \
+            "評分用的 cutout.png 是原本的"
+        assert not np.array_equal(np.asarray(Image.open(os.path.join(dn, "cutout-refine.png"))), np.asarray(big))
+        assert "抹平臉上彩繪" in app.ultra_md_line(mn)
+        try:
+            app.submit_ultra(gid, 80, None, True, None, 30)
+            raise AssertionError("勾了沒點要擋")
+        except Exception as e:   # noqa: BLE001
+            assert "點一下臉" in str(getattr(e, "message", e))
+        # 關著：勾了也不理（照舊用 cutout.png）
+        app.FLATTEN_PAINT_ON = False
+        app.submit_ultra(gid, 80, None, True, [200, 190], 30)
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+        assert j["status"] == "done" and seen[-1] == os.path.join(d, "cutout.png"), seen[-1]
+    finally:
+        app.FLATTEN_PAINT_ON = old
+        app._run_refiner = orig
+
+
 def _stop_jobs():
     app = sys.modules.get("app")
     if app is not None and getattr(app, "JOBS", None) is not None:

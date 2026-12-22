@@ -645,3 +645,48 @@ def advice_md(ck, info):
     if (info.get("waited") or 0) > WAIT_NOTE_SECS:
         lines.append("\n（顯卡剛才在忙，等了 %.0f 秒）" % info["waited"])
     return "\n".join(lines)
+
+
+# ───────────────────────── 第六輪 A5：精修前把臉上的彩繪抹平（實驗 F2 過了才會打開） ─────────────────────────
+
+FLAT_MAX_FRAC = 0.5          # 抹掉超過框的一半 → 一定是膚色猜錯了，不做
+
+
+def flatten_paint(rgba, box, de=18.0, grow=2):
+    """框（x0, y0, x1, y1）裡：膚色 = 框中間比較亮的六成的中位數顏色（Lab 距離 < de）；被膚色「包住」的
+    （眼睛、眉毛、嘴巴、腮紅）往外擴 grow px 之後用旁邊的顏色補（OpenCV Telea）。碰到框邊的（瀏海）不動，透明度不變。
+    只用在給二次精修的那份照片，原圖不動。回傳 (新圖, 抹掉的比例, 不行的原因)：
+    沒有東西可以抹、或抹掉超過一半（膚色猜錯）→ 原圖照樣回傳，原因寫在第三個。"""
+    import cv2
+    from scipy import ndimage as ndi
+    src = rgba.convert("RGBA")
+    arr = np.asarray(src).copy()
+    h0, w0 = arr.shape[:2]
+    x0, y0, x1, y1 = (int(v) for v in box)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w0, x1), min(h0, y1)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return src, 0.0, "框太小"
+    rgb = np.ascontiguousarray(arr[y0:y1, x0:x1, :3])
+    alpha = arr[y0:y1, x0:x1, 3] > 127
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab[..., 0] *= 100.0 / 255.0                         # OpenCV 的 8 位元 Lab → 近似 CIE（L 0–100）
+    lab[..., 1:] -= 128.0
+    h, w = alpha.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    centre = alpha & (((xx - w / 2) / (0.35 * w)) ** 2 + ((yy - h / 2) / (0.35 * h)) ** 2 <= 1)
+    if centre.sum() < 16:
+        return src, 0.0, "框的中間沒有主體，點在臉的中間再試一次"
+    L = lab[..., 0][centre]
+    ref = np.median(lab[centre][L >= np.percentile(L, 40)], axis=0)
+    skin = alpha & (np.linalg.norm(lab - ref, axis=2) < de)
+    skin = ndi.binary_opening(skin, iterations=1)
+    marks = ndi.binary_fill_holes(skin) & ~skin & alpha
+    marks = ndi.binary_dilation(marks, iterations=grow) & alpha
+    frac = float(marks.mean())
+    if frac == 0:
+        return src, 0.0, "框裡找不到被膚色包住的眼睛、嘴巴（可能點歪了，或膚色跟背景太像）"
+    if frac > FLAT_MAX_FRAC:
+        return src, frac, "框裡超過一半會被抹掉，膚色大概猜錯了，不做"
+    out = cv2.inpaint(rgb, marks.astype(np.uint8) * 255, 4, cv2.INPAINT_TELEA)
+    arr[y0:y1, x0:x1, :3] = out
+    return Image.fromarray(arr, "RGBA"), frac, ""

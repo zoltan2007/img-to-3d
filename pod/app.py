@@ -50,6 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import autoopt                  # noqa: E402
+import facefix                  # noqa: E402
 import gallery_store as store   # noqa: E402
 import gpu_arbiter as gpu       # noqa: E402
 import hy21                     # noqa: E402
@@ -148,6 +149,21 @@ ULTRA_MISSING_AUTO = ("（這台沒有裝「二次精修（超細）」，所以
                       "要 24 GB 顯示記憶體的卡。）")
 ULTRA_MISSING = ("**想要更細？**「二次精修（超細）」這台沒有裝：在電腦重跑 `start.ps1`，它會一起裝"
                  "（第二套環境＋約 9 GB 權重，第一次約 10 分鐘；要 24 GB 顯示記憶體的卡）。")
+
+
+# 第六輪
+REFINE_SUBJECT_PX = 870        # 二次精修（UltraShape）把主體縮放到 1024 × 0.85 px：照片裡的主體比這個小，細節就受照片限制
+FLATTEN_PAINT_ON = False       # 「先把臉上的彩繪抹平再精修」：實驗 F2 過了才打開（spec-round6 §6.4）
+FACEFIX_OK_PRESETS = ("fine", "finer", "ultra")     # 草稿太粗，修平沒有意義
+FACEFIX_FRONT = 768            # 臉部修平：點的那張正面圖的大小（px）
+FACEFIX_STRENGTH = [("輕", "light"), ("中", "normal"), ("強", "strong")]
+FACEFIX_MODES = [("只填凹痕（建議）", "fill"), ("整個磨平（鼻子也會變平）", "smooth")]
+FACEFIX_MISS = "沒有點到模型，再點一次。"
+FACEFIX_NOTHING = "這個範圍裡沒有要填的凹痕，沒有存新的。"
+FACEFIX_ABOUT = ("二次精修有時會把「畫」在臉上的眼睛、嘴巴刻成凹痕，看起來像面具。這個工具只在你點的範圍裡，"
+                 "把凹下去的地方填平；鼻子、嘴唇這些凸出來的不會動。不用顯卡，通常不到一分鐘。原本那件會留著。"
+                 "（它只是把一塊表面整平，不會幫你雕出眼睛，也不是模型學會了什麼。）")
+REROLL_LINE = "同一個形狀、同一張照片，換一組亂數重新長細節。臉可能變好也可能變差；兩件都會留著，你挑。"
 
 
 def face_budget(preset, ui_faces):
@@ -1089,7 +1105,8 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
         t = time.time()
         try:
             view = (meta.get("score") or {}).get("view")
-            meta["files"]["detail"] = render.detail_sheet(mesh, os.path.join(d, "detail.jpg"), view)   # 用完整的網格
+            meta["files"]["detail"] = render.detail_sheet(mesh, os.path.join(d, "detail.jpg"), view,   # 用完整的網格
+                                                          centre=detail_centre(meta, mesh))
         except Exception as e:   # noqa: BLE001 — 細節圖失敗不影響成品
             log("細節圖失敗：%r" % e)
         stages["detail"] = round(time.time() - t, 2)
@@ -1137,6 +1154,22 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
     meta["stl_reports"] = {str(int(longest)): rep}
     store.write_meta(d, meta)
     return entry_view(d, meta), entry_files(d, meta)
+
+
+def detail_centre(meta, mesh):
+    """第六輪：細節圖放大哪裡。這筆（或它修平自／精修自的那筆）做過臉部修平 → 點的那個地方（模型座標）；沒有 → None（頭）。"""
+    seen, m = set(), meta
+    try:
+        while m and m.get("id") not in seen:
+            seen.add(m.get("id"))
+            cn = (m.get("facefix") or {}).get("centre_n")
+            if cn is not None:
+                return facefix.denormalise_centre(mesh, cn)
+            nxt = m.get("fixed_from") or m.get("refined_from")
+            m = _detail(nxt)[1] if nxt else None
+    except Exception as e:   # noqa: BLE001 — 細節圖放大的位置找不到就放大頭
+        log("細節圖的中心點：%r" % e)
+    return None
 
 
 def score_cfg():
@@ -1780,9 +1813,34 @@ def ultra_plan_md(meta):
         extra = "（實機只在 Hunyuan3D-2.1 的結果上試過）"
     if (meta.get("params") or {}).get("preset") == "draft":
         extra += "（草稿比較粗，先用精細做一次再精修比較好）"
+    px = subject_px_line(subject_px(store.entry_dir(OUT_DIR, meta["id"])))
     return ("**二次精修（超細）**：用同一張照片、另一個專門補細節的模型，在這個形狀上再算一次細節"
-            "（不是模型學會了什麼）。%s。整張顯卡都要用，這段時間不能做別的。原本這件會留著，做好會並排比較。%s%s"
-            % (t, ("（%s）" % note) if note else "", extra))
+            "（不是模型學會了什麼）。%s。整張顯卡都要用，這段時間不能做別的。原本這件會留著，做好會並排比較。%s%s%s"
+            % (t, ("（%s）" % note) if note else "", extra, ("\n\n" + px) if px else ""))
+
+
+def subject_px(d):
+    """第六輪 A4：去背圖裡主體的長邊（px，alpha 的外框）。讀不到 → None。"""
+    if not d:
+        return None
+    try:
+        with Image.open(os.path.join(d, "cutout.png")) as im:
+            if im.mode != "RGBA":
+                return max(im.size)
+            bb = im.getchannel("A").point(lambda a: 255 if a > 127 else 0).getbbox()
+    except (OSError, ValueError):
+        return None
+    return max(bb[2] - bb[0], bb[3] - bb[1]) if bb else None
+
+
+def subject_px_line(s):
+    """精修會用到照片的多少：主體不到 870 px → 說照片是瓶頸；夠大 → 空字串。"""
+    if not s or s >= REFINE_SUBJECT_PX:
+        return ""
+    t = "照片裡主體只有 %d px，精修模型最多用到 %d px：照片再大一點細節會更多。" % (int(s), REFINE_SUBJECT_PX)
+    if s < 600:
+        t += "這張偏小，臉這種小地方容易做成凹痕。"
+    return t
 
 
 def _run_refiner(mesh_path, cut, out, settings, seed, prog, note=None):
@@ -1815,11 +1873,16 @@ def _run_refiner(mesh_path, cut, out, settings, seed, prog, note=None):
             raise
 
 
-def refine_ultra(gid, longest_mm=None, progress=None, auto=None):
+REFINE_ENGINES = ("ultrashape",)     # 第六輪：引擎表（Direct3D-V3 要等實驗 D 過了才加，spec-round6 §6.5）
+
+
+def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engine=None, image=None):
     """二次精修：這一筆的網格＋同一張去背圖 → 背景程式（UltraShape）重新長細節 → 簡化到列印面數 → 修補 → 報告 → 評分
     → 細節圖 → 同一組的新一筆（refined_from，品質「超細」）。原本那筆不動。
     把關（autoopt.ultra_guard）：輪廓掉太多、要最後手段修補、多出很多塊 → 新的那筆只當候選。
     auto：自動優化傳進來的 meta.auto（新的一筆先當候選，最後由自動優化標最好的）。
+    第六輪：seed（None = 這筆的種子；「換個種子再精修」傳別的）、engine（None = "ultrashape"）、
+    image（給了 → 精修用這張圖代替 cutout.png，例如抹平彩繪的那張；存成新一筆的 cutout-refine.png，評分還是用 cutout.png）。
     回傳 (預覽, 檔案, 說明, 新 id, verdict)。"""
     d, meta, _ = _detail(gid)
     if not meta:
@@ -1835,14 +1898,27 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None):
     prog = progress or (lambda *a, **k: None)
     model = meta.get("model")
     settings, note = refine_settings()
-    seed = int(pr.get("seed", 0) or 0)
+    engine = engine or "ultrashape"
+    if engine not in REFINE_ENGINES:
+        raise gr.Error("這台沒有「%s」這個精修引擎" % engine)
+    src_seed = int(pr.get("seed", 0) or 0)
+    seed = src_seed if seed is None else int(seed) % 2**31
+    if image and not os.path.exists(image):
+        raise gr.Error("精修要用的圖不見了，再按一次")
     faces_ui = _faces_ui(pr)
     nd, nmeta = new_entry(meta.get("mode") or "single", model, meta.get("group") or gid)
     for name in ("input.png", "cutout.png", "thumb.jpg"):
         if os.path.exists(os.path.join(d, name)):
             shutil.copy(os.path.join(d, name), os.path.join(nd, name))
-    p = {"seed": seed, "preset": "ultra", "refiner": "ultrashape", "from_preset": pr.get("preset"),
+    p = {"seed": seed, "preset": "ultra", "refiner": engine, "from_preset": pr.get("preset"),
          "faces": face_budget("ultra", faces_ui) or FACE_MAX, "faces_ui": faces_ui}
+    if seed != src_seed:
+        p["seed_from"] = src_seed                      # 換個種子再精修
+    cut = os.path.join(d, "cutout.png")
+    if image:
+        shutil.copy(image, os.path.join(nd, "cutout-refine.png"))
+        cut = os.path.join(nd, "cutout-refine.png")
+        p["image"] = "flattened"
     p.update(settings)
     nmeta.update(refined_from=gid, prep=meta.get("prep"), text=meta.get("text"), params=p, views=["front"])
     nmeta["files"]["thumb"] = "thumb.jpg"
@@ -1853,7 +1929,7 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None):
     raw_ply = os.path.join(nd, "refine-raw.ply")
     try:
         stage(prog, 0.02, 1, "準備（原本的網格、去背圖）")
-        r, used, lowered, stages = _run_refiner(os.path.join(d, meta["files"]["glb"]), os.path.join(d, "cutout.png"),
+        r, used, lowered, stages = _run_refiner(os.path.join(d, meta["files"]["glb"]), cut,
                                                 raw_ply, settings, seed, prog, note)
         p.update(used)
         mesh = trimesh.load(raw_ply, force="mesh", process=False)
@@ -1866,7 +1942,8 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None):
             t2 = time.time()
             mesh = simplify(mesh, p["faces"])
             stages["simplify"] = round(time.time() - t2, 2)
-        nmeta["ultra"] = {"from": gid, "settings": used, "lowered": lowered, "note": note,
+        nmeta["ultra"] = {"from": gid, "settings": used, "lowered": lowered, "note": note, "engine": engine,
+                          "seed": seed, "reroll": seed != src_seed, "image": "flattened" if image else "cutout",
                           "watertight_raw": r.get("watertight_raw"), "faces_raw": raw,
                           "secs_refine": r.get("secs"), "vram_peak_gb": r.get("vram_peak_gb")}
         stage(prog, 0.82, 4)
@@ -1899,6 +1976,8 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None):
     nmeta["ultra"] = u
     if cmp_name:
         nmeta["files"]["compare"] = cmp_name
+    if image:
+        nmeta["files"]["refine_input"] = "cutout-refine.png"
     nmeta["candidate"] = True if auto else verdict != "better"
     store.write_meta(nd, nmeta)
     store.update_meta(OUT_DIR, gid, ultra_last={"gid": nmeta["id"], "verdict": verdict, "why": gwhy})
@@ -1916,6 +1995,10 @@ def ultra_md_line(meta):
     st = u.get("settings") or {}
     s = "**二次精修（超細）**：%s" % (u.get("why") or "")
     bits = ["latent %s、網格 %s、%s 步" % (format(int(st.get("num_latents") or 0), ","), st.get("octree"), st.get("steps"))]
+    if u.get("reroll"):
+        bits.append("換了種子（%s）" % u.get("seed"))
+    if u.get("image") == "flattened":
+        bits.append("用的是抹平臉上彩繪的照片")
     if u.get("lowered") == "oom":
         bits.append("預設設定顯示記憶體不足，改用省記憶體的設定")
     elif u.get("lowered") == "small_card":
@@ -1948,7 +2031,7 @@ def refine_cli(gid):
     return 0
 
 
-def ultra_current(gid, longest_mm, progress=gr.Progress()):
+def ultra_current(gid, longest_mm, seed=None, engine=None, image=None, progress=gr.Progress()):
     """單張分頁的「二次精修（超細）」（背景工作 ultra）。輸出跟 refine_current 一樣。
     把關沒過 → 畫面留在原本那件（超細那件在作品庫當候選）。"""
     if not gid:
@@ -1956,7 +2039,8 @@ def ultra_current(gid, longest_mm, progress=gr.Progress()):
     t0 = time.time()
     try:
         with busy():
-            view, files, info, nid, verdict = refine_ultra(gid, longest_mm, progress)
+            view, files, info, nid, verdict = refine_ultra(gid, longest_mm, progress, seed=seed, engine=engine,
+                                                           image=image)
     except Exception as e:
         note_fail(t0, "二次精修（超細）", e)
         raise
@@ -1968,14 +2052,14 @@ def ultra_current(gid, longest_mm, progress=gr.Progress()):
     return view, files, info, nid, _hide(), _hide(), _hide()
 
 
-def gallery_ultra(gid, mm, progress=gr.Progress()):
+def gallery_ultra(gid, mm, seed=None, engine=None, image=None, progress=gr.Progress()):
     """作品庫的「二次精修（超細）」（背景工作 gultra）。回傳新的一筆的 id。"""
     if not gid:
         raise gr.Error("先點一個作品")
     t0 = time.time()
     try:
         with busy():
-            _v, _f, _i, nid, _verdict = refine_ultra(gid, mm, progress)
+            _v, _f, _i, nid, _verdict = refine_ultra(gid, mm, progress, seed=seed, engine=engine, image=image)
     except Exception as e:
         note_fail(t0, "二次精修（超細）", e)
         raise
@@ -1992,6 +2076,452 @@ def _ultra_note(t0, nid):
             photos = [os.path.join(d, meta["files"]["compare"])]
         line = (meta.get("ultra") or {}).get("why")
     note_done(t0, "二次精修（超細）", [nid], photos=photos, line=line)
+
+
+# ───────────────────────── 第六輪：臉部修平、換個種子再精修、抹平彩繪 ─────────────────────────
+
+def can_facefix(meta, d=None):
+    """「臉部修平」能不能用在這一筆。回傳 (可以?, 不行的原因)。不用顯卡，什麼模型的結果都可以（草稿除外）。"""
+    if not meta:
+        return False, "找不到這筆作品"
+    if meta.get("mode") not in ("single", "text", "multi"):
+        return False, "臉部修平只能用在生成的作品"
+    if ((meta.get("params") or {}).get("preset") or "fine") not in FACEFIX_OK_PRESETS:
+        return False, "草稿太粗，先用精細做一次再修平"
+    glb = (meta.get("files") or {}).get("glb")
+    if not glb:
+        return False, "這筆沒有網格"
+    d = d or store.entry_dir(OUT_DIR, meta["id"])
+    if not d or not os.path.exists(os.path.join(d, glb)):
+        return False, "這筆的網格檔不見了"
+    return True, ""
+
+
+def _facefix_view(meta):
+    """正面圖的方向：評分找到的那個（照片的方向），沒有就 az 0、el 10。"""
+    v = (meta.get("score") or {}).get("view") or {}
+    return {"az": float(v.get("az", 0.0) or 0.0), "el": float(v.get("el", 10.0) if v.get("el") is not None else 10.0)}
+
+
+_FF_MESH = {}
+
+
+def _ff_mesh(path):
+    """讀網格（同一個檔案、沒改過就用記憶體裡的；最多留 4 個）。"""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return None
+    m = _FF_MESH.get(key)
+    if m is None:
+        m = load_glb(path)
+        if len(_FF_MESH) >= 4:
+            _FF_MESH.pop(next(iter(_FF_MESH)))
+        _FF_MESH[key] = m
+    return m
+
+
+def _ff_camera_mesh(d, meta):
+    """點的那張正面圖是用哪個網格畫的：有手機預覽就用預覽（快；外框跟主網格一樣），沒有就主網格。"""
+    f = meta["files"].get("preview") or meta["files"]["glb"]
+    return _ff_mesh(os.path.join(d, f))
+
+
+def facefix_front(gid):
+    """臉部修平：點的那張正面圖（768 px，存成作品資料夾裡的 facefix-front.jpg，下次直接用）。回傳路徑或 None。"""
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    if not meta or not can_facefix(meta, d)[0]:
+        return None
+    p = os.path.join(d, "facefix-front.jpg")
+    src = os.path.join(d, meta["files"].get("preview") or meta["files"]["glb"])
+    try:
+        if os.path.exists(p) and os.path.getmtime(p) >= os.path.getmtime(src):
+            return p
+        v = _facefix_view(meta)
+        render.render_view(_ff_camera_mesh(d, meta), v["az"], v["el"], FACEFIX_FRONT).save(p, "JPEG", quality=88)
+    except Exception as e:   # noqa: BLE001 — 畫不出來就不顯示
+        log("臉部修平的正面圖失敗：%r" % e)
+        return None
+    return p
+
+
+def _tap_xy(tap_xy):
+    try:
+        x, y = (float(t) for t in list(tap_xy)[:2])
+    except (TypeError, ValueError):
+        raise gr.Error("先在正面圖上點一下臉的中間") from None
+    return x, y
+
+
+def _radius_pct(radius_pct):
+    lo, hi, dflt = facefix.RADIUS_PCT
+    try:
+        return float(min(hi, max(lo, float(radius_pct))))
+    except (TypeError, ValueError):
+        return float(dflt)
+
+
+def facefix_preview(gid, tap_xy, radius_pct):
+    """點了以後：正面圖上畫出會處理的範圍（用預覽的網格算，不到 1 秒，不排工作）。
+    點到背景 → gr.Error（沒有點到模型）。回傳 PIL 圖。"""
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    if not meta:
+        raise gr.Error("先點一個作品")
+    front = facefix_front(gid)
+    if not front:
+        raise gr.Error("這筆畫不出正面圖")
+    x, y = _tap_xy(tap_xy)
+    v = _facefix_view(meta)
+    cam = _ff_camera_mesh(d, meta)
+    hit = facefix.pick_point(cam, v["az"], v["el"], FACEFIX_FRONT, x, y)
+    if hit is None:
+        raise gr.Error(FACEFIX_MISS)
+    radius = _radius_pct(radius_pct) / 100.0 * float(np.max(cam.extents))
+    with Image.open(front) as im:
+        return facefix.ring_overlay(im, cam, v["az"], v["el"], hit[0], radius)
+
+
+def facefix_md_line(meta):
+    """作品說明裡臉部修平的那一句（新的一筆用）。"""
+    ff = meta.get("facefix") or {}
+    st = ff.get("stats") or {}
+    if not ff:
+        return ""
+    mm = int((meta.get("print_opts") or {}).get("longest_mm") or 80)
+    s = "**臉部修平**：動了 %s 個點，最多%s了 %.1f mm（以最長邊 %d mm 計）。" % (
+        format(int(st.get("moved") or 0), ","), "填" if ff.get("mode") == "fill" else "磨", float(st.get("max_mm") or 0), mm)
+    s += "（範圍 %g %%、力度%s、%s）" % (float(ff.get("radius_pct") or 0), dict((v, k) for k, v in FACEFIX_STRENGTH).get(
+        ff.get("strength"), ff.get("strength")), "只填凹痕" if ff.get("mode") == "fill" else "整個磨平")
+    return s
+
+
+def face_fix(gid, tap_xy, radius_pct=None, strength="normal", mode="fill", longest_mm=None, progress=None):
+    """臉部修平：這一筆的主網格 → 點的地方附近把凹痕填平（facefix.relax）→ 列印前整理 → 同一組的新一筆（fixed_from）。
+    tap_xy：768 px 正面圖上的 (x, y)（gr.SelectData.index）。原本那筆不動（只記 facefix_last）。
+    點到背景 → gr.Error；範圍裡沒有要填的 → gr.Error（沒有新的一筆）。回傳 (預覽, 檔案, 說明, 新 id)。"""
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    if not meta:
+        raise gr.Error("找不到這筆作品")
+    ok, why = can_facefix(meta, d)
+    if not ok:
+        raise gr.Error(why)
+    x, y = _tap_xy(tap_xy)
+    rpct = _radius_pct(radius_pct if radius_pct is not None else facefix.RADIUS_PCT[2])
+    strength = strength if strength in facefix.ROUNDS else "normal"
+    mode = "smooth" if mode == "smooth" else "fill"
+    prog = progress or (lambda *a, **k: None)
+    t0 = time.time()
+    stages = {}
+    stage(prog, 0.05, 2, "讀網格")
+    mesh = load_glb(os.path.join(d, meta["files"]["glb"]))
+    view = _facefix_view(meta)
+    cam = _ff_camera_mesh(d, meta)
+    hit = facefix.pick_point(mesh, view["az"], view["el"], FACEFIX_FRONT, x, y, ref=np.asarray(cam.vertices))
+    if hit is None:
+        raise gr.Error(FACEFIX_MISS)
+    centre, view_dir = hit
+    scale = float(np.max(mesh.extents)) or 1.0
+    radius = rpct / 100.0 * scale
+    stages["load"] = round(time.time() - t0, 2)
+    stage(prog, 0.15, 3, "填平凹痕")
+    try:
+        new_v, st = facefix.relax(mesh, centre, radius, view_dir, mode, facefix.ROUNDS[strength])
+    except facefix.FacefixError as e:
+        raise gr.Error(str(e)) from None
+    stages["generate"] = st.get("secs", 0)
+    if not st.get("moved"):
+        raise gr.Error(FACEFIX_NOTHING)
+    pr = dict(meta.get("params") or {})
+    po = dict(meta.get("print_opts") or {})
+    longest = float(longest_mm or po.get("longest_mm", 80))
+    st["max_mm"] = round(float(st.get("max", 0.0)) / scale * longest, 2)
+    new = trimesh.Trimesh(new_v, np.asarray(mesh.faces), process=False)
+    # 原本就封閉、修平後還是 manifold → 不用再修補（修補可能重建外殼，會把剛填好的細節弄糊）
+    keep_closed = bool(mesh.is_watertight) and pp.is_manifold(new) is True
+    nd, nmeta = new_entry(meta.get("mode") or "single", meta.get("model"), meta.get("group") or gid)
+    for name in sorted(os.listdir(d)):
+        if name in ("thumb.jpg",) or (name.startswith(("input", "cutout")) and name.endswith(".png")):
+            shutil.copy(os.path.join(d, name), os.path.join(nd, name))
+    ff = {"from": gid, "tap": [x, y], "centre": [round(float(c), 6) for c in centre],
+          "centre_n": [round(float(c), 6) for c in facefix.normalise_centre(mesh, centre)],
+          "radius": round(radius, 6), "radius_pct": rpct, "strength": strength, "mode": mode, "view": view,
+          "repaired": not keep_closed,
+          "stats": {k: st.get(k) for k in ("moved", "max_mm", "k", "rounds", "roi_verts", "secs", "flipped")}}
+    pr["facefix"] = {"tap": [x, y], "radius_pct": rpct, "strength": strength, "mode": mode}
+    nmeta.update(fixed_from=gid, prep=meta.get("prep"), text=meta.get("text"), params=pr,
+                 views=meta.get("views") or ["front"], facefix=ff)
+    if os.path.exists(os.path.join(nd, "thumb.jpg")):
+        nmeta["files"]["thumb"] = "thumb.jpg"
+    try:
+        stage(prog, 0.3, 4)
+        po2 = print_opts(longest, po.get("repair", True) and not keep_closed, po.get("flat_pct", 0))
+        out_view, files = write_outputs(nd, nmeta, new, po2, time.time() - t0,
+                                        {"faces_raw": int(len(mesh.faces)), "stages": stages}, prog)
+        nmeta = store.read_meta(nd) or nmeta
+        stage(prog, 0.97, 5, "前後比較圖")
+        try:
+            after = load_glb(os.path.join(nd, nmeta["files"]["glb"]))
+            zoom = facefix.closeup_zoom(mesh, radius)
+            tmp = [os.path.join(nd, "facefix-before.jpg"), os.path.join(nd, "facefix-after.jpg")]
+            render.closeup(mesh, view, centre, zoom).save(tmp[0], "JPEG", quality=88)
+            render.closeup(after, view, facefix.denormalise_centre(after, ff["centre_n"]), zoom).save(
+                tmp[1], "JPEG", quality=88)
+            if render.compare_strip(tmp, os.path.join(nd, "facefix-compare.jpg")):
+                nmeta["files"]["facefix_compare"] = "facefix-compare.jpg"
+            for t in tmp:
+                os.remove(t)
+        except Exception as e:   # noqa: BLE001 — 比較圖失敗不影響成品
+            log("臉部修平前後比較圖失敗：%r" % e)
+        nmeta["facefix"]["secs_total"] = round(time.time() - t0, 1)
+        store.write_meta(nd, nmeta)
+    except Exception as e:
+        shutil.rmtree(nd, ignore_errors=True)
+        log("臉部修平失敗：%r" % e)
+        if isinstance(e, gr.Error):
+            raise
+        raise _unexpected(e) from e
+    store.update_meta(OUT_DIR, gid, facefix_last={"gid": nmeta["id"]})
+    info = (result_md(nmeta) + "\n\n已存進「作品庫」（`%s`）。" % nmeta["id"] + "\n\n" + facefix_md_line(nmeta))
+    return out_view, files, info, nmeta["id"]
+
+
+def facefix_compare(meta, d=None):
+    """臉部修平前後的比較圖：這筆就是修平的 → 它自己的；這筆修平過 → 最近那次的。沒有 → None。"""
+    d = d or store.entry_dir(OUT_DIR, meta["id"])
+    f = meta["files"].get("facefix_compare")
+    if f and d and os.path.exists(os.path.join(d, f)):
+        return os.path.join(d, f)
+    last = (meta.get("facefix_last") or {}).get("gid")
+    if last:
+        dd, mm, _ = _detail(last)
+        if mm and mm["files"].get("facefix_compare") and os.path.exists(os.path.join(dd, mm["files"]["facefix_compare"])):
+            return os.path.join(dd, mm["files"]["facefix_compare"])
+    return None
+
+
+def facefix_status_md(meta):
+    """修平區下面那一行：這筆修平過 → 指到新的那筆。（這筆本身是修平的：結果已經在作品說明裡，不重複。）"""
+    last = (meta.get("facefix_last") or {}).get("gid")
+    if last and _detail(last)[1]:
+        return "上次修平存成 `%s`（在作品庫）。" % last
+    return ""
+
+
+def facefix_current(gid, tap_xy, radius_pct, strength, mode, longest_mm, progress=gr.Progress()):
+    """單張分頁的「臉部修平」（背景工作 facefix；不用顯卡）。輸出跟 ultra_current 一樣。"""
+    if not gid:
+        raise gr.Error("先生成一個（或點一個候選）")
+    t0 = time.time()
+    try:
+        with busy():
+            view, files, info, nid = face_fix(gid, tap_xy, radius_pct, strength, mode, longest_mm, progress)
+    except Exception as e:
+        note_fail(t0, "臉部修平", e)
+        raise
+    _facefix_note(t0, nid)
+    return view, files, info, nid, _hide(), _hide(), _hide()
+
+
+def gallery_facefix(gid, tap_xy, radius_pct, strength, mode, mm, progress=gr.Progress()):
+    """作品庫的「臉部修平」（背景工作 gfacefix）。回傳新的一筆的 id。"""
+    if not gid:
+        raise gr.Error("先點一個作品")
+    t0 = time.time()
+    try:
+        with busy():
+            _v, _f, _i, nid = face_fix(gid, tap_xy, radius_pct, strength, mode, mm, progress)
+    except Exception as e:
+        note_fail(t0, "臉部修平", e)
+        raise
+    _facefix_note(t0, nid)
+    return nid
+
+
+def _facefix_note(t0, nid):
+    d, meta, _ = _detail(nid)
+    photos = None
+    if meta and meta["files"].get("facefix_compare"):
+        photos = [os.path.join(d, meta["files"]["facefix_compare"])]
+    note_done(t0, "臉部修平", [nid], photos=photos, line=facefix_md_line(meta or {}).replace("**", "") or None)
+
+
+def can_reroll(meta):
+    """「換個種子再精修一次」：這筆是二次精修的結果、原本那筆還在、而且可以精修。回傳 (可以?, 原因)。"""
+    if not meta or (meta.get("params") or {}).get("preset") != "ultra" or not meta.get("refined_from") \
+            or not meta.get("ultra"):
+        return False, "只有二次精修（超細）的結果可以換種子再精修"
+    src = _detail(meta["refined_from"])[1]
+    if not src:
+        return False, "精修前的那一筆已經刪掉了，不能再精修"
+    return can_ultra(src)
+
+
+def reroll_plan_md(meta):
+    if not REFINE_OK or not can_reroll(meta)[0]:
+        return ""
+    px = subject_px_line(subject_px(store.entry_dir(OUT_DIR, meta["refined_from"])))
+    return "**換個種子再精修一次**：%s約 %d 分鐘，整張顯卡都要用。%s" % (
+        REROLL_LINE, max(1, round(ultra_typical()[0] / 60.0)), ("\n\n" + px) if px else "")
+
+
+def _reroll_check(gid):
+    """回傳 (精修前那筆的 id, 新種子, 引擎, 要用的圖或 None, 標題)。"""
+    meta = _detail(gid)[1] if gid else None
+    if not meta:
+        raise gr.Error("先生成一個（或點一個作品）")
+    if not REFINE_OK:
+        raise gr.Error("二次精修（超細）這台沒有裝：在電腦重跑 start.ps1")
+    ok, why = can_reroll(meta)
+    if not ok:
+        raise gr.Error(why)
+    pr = meta.get("params") or {}
+    seed = (int(pr.get("seed", 0) or 0) + 1) % 2**31
+    engine = pr.get("refiner") or "ultrashape"
+    img = None
+    if (meta.get("ultra") or {}).get("image") == "flattened":       # 上次用抹平的照片 → 這次也用同一張
+        p = os.path.join(store.entry_dir(OUT_DIR, gid), "cutout-refine.png")
+        img = p if os.path.exists(p) else None
+    title = "換個種子再精修・%s 種子 %s" % (meta.get("model_label", ""), seed)
+    return meta["refined_from"], seed, engine, img, title
+
+
+def submit_reroll(gid, longest_mm, b_state=None):
+    """單張分頁的「換個種子再精修一次」：精修前那一筆用 種子 + 1 再精修（背景工作 ultra）。"""
+    src, seed, engine, img, title = _reroll_check(gid)
+    return _accepted("ultra", title, {"gid": src, "longest_mm": longest_mm, "seed": seed, "engine": engine},
+                     files={"image": img} if img else None,
+                     extra={"ctx": b_state if isinstance(b_state, dict) else None})
+
+
+def submit_greroll(gid, mm):
+    src, seed, engine, img, title = _reroll_check(gid)
+    return _accepted("gultra", title + "（%s）" % src, {"gid": src, "mm": mm, "seed": seed, "engine": engine},
+                     files={"image": img} if img else None)
+
+
+def _facefix_args(gid, tap, radius_pct, strength, mode):
+    meta = _detail(gid)[1] if gid else None
+    if not meta:
+        raise gr.Error("先生成一個（或點一個作品）")
+    ok, why = can_facefix(meta)
+    if not ok:
+        raise gr.Error(why)
+    if not tap:
+        raise gr.Error("先在正面圖上點一下臉的中間")
+    x, y = _tap_xy(tap)
+    return meta, {"gid": gid, "tap_xy": [round(x, 1), round(y, 1)], "radius_pct": _radius_pct(radius_pct),
+                  "strength": strength if strength in facefix.ROUNDS else "normal",
+                  "mode": "smooth" if mode == "smooth" else "fill"}
+
+
+def submit_facefix(gid, tap, radius_pct, strength, mode, longest_mm, b_state=None):
+    """單張分頁的「修平，存成新的一件」（背景工作 facefix；不用顯卡）。"""
+    meta, a = _facefix_args(gid, tap, radius_pct, strength, mode)
+    a["longest_mm"] = longest_mm
+    return _accepted("facefix", "臉部修平・%s 種子 %s" % (meta.get("model_label", ""), (meta.get("params") or {}).get(
+        "seed", "?")), a, extra={"ctx": b_state if isinstance(b_state, dict) else None})
+
+
+def submit_gfacefix(gid, tap, radius_pct, strength, mode, mm):
+    meta, a = _facefix_args(gid, tap, radius_pct, strength, mode)
+    a["mm"] = mm
+    return _accepted("gfacefix", "臉部修平・%s（%s）" % (meta.get("model_label", ""), gid), a)
+
+
+def facefix_open(gid):
+    """打開「臉部修平」：正面圖（第一次要畫，約 1–2 秒）；點的位置清掉。"""
+    p = facefix_front(gid)
+    hint = "點一下臉的中間。" if p else "這筆畫不出正面圖。"
+    return gr.update(value=p), None, hint
+
+
+def facefix_tap(gid, radius_pct, evt: gr.SelectData):
+    """點了正面圖：記下位置、畫出範圍。點到背景 → 圖不變、說「沒有點到模型」。"""
+    tap = list(evt.index)[:2] if evt is not None and evt.index is not None else None
+    try:
+        im = facefix_preview(gid, tap, radius_pct)
+    except gr.Error as e:
+        return gr.update(value=facefix_front(gid)), None, str(e.message if hasattr(e, "message") else e)
+    return gr.update(value=im), tap, ("外面的紅圈是範圍（圈外一點都不動），細的內圈是全力處理的地方，越往外越輕："
+                                      "眼睛、嘴巴要在內圈裡。不對就再點一次；滑桿可以改大小。")
+
+
+def facefix_radius(gid, tap, radius_pct):
+    """滑桿放開：重畫範圍。"""
+    if not tap:
+        return gr.update()
+    try:
+        return gr.update(value=facefix_preview(gid, tap, radius_pct))
+    except gr.Error:
+        return gr.update()
+
+
+# ── 抹平彩繪（A5；FLATTEN_PAINT_ON 才顯示） ──
+
+def flatten_box(size, tap, pct, subject):
+    """照片上點的位置 → 正方形框（半邊 = 主體長邊 × pct %），不超出圖。"""
+    x, y = _tap_xy(tap)
+    half = max(4.0, float(subject or max(size)) * float(pct) / 100.0)
+    w, h = size
+    return (int(max(0, x - half)), int(max(0, y - half)), int(min(w, x + half)), int(min(h, y + half)))
+
+
+def flatten_for(gid, tap, pct):
+    """這筆的 cutout.png → 框裡的彩繪抹平 → (新圖, 框, 抹掉幾成, 不行的原因)。"""
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    if not meta or not os.path.exists(os.path.join(d, "cutout.png")):
+        raise gr.Error("這筆沒有存去背圖")
+    with Image.open(os.path.join(d, "cutout.png")) as im:
+        rgba = im.convert("RGBA")
+    box = flatten_box(rgba.size, tap, pct, subject_px(d))
+    out, frac, why = prep.flatten_paint(rgba, box)
+    return out, box, frac, why
+
+
+def flatten_preview(gid, tap, pct):
+    """抹平前後（只有框那一塊，左：原本，右：抹平）。回傳 (圖, 說明)。"""
+    if not tap:
+        return None, "在照片上點一下臉的中間。"
+    out, box, frac, why = flatten_for(gid, tap, pct)
+    d = store.entry_dir(OUT_DIR, gid)
+    with Image.open(os.path.join(d, "cutout.png")) as im:
+        before = preview_on_white(im.convert("RGBA").crop(box), 256)
+    after = preview_on_white(out.crop(box), 256)
+    strip = Image.new("RGB", (516, 256), (255, 255, 255))
+    strip.paste(ImageOps.contain(before, (256, 256)), (0, 0))
+    strip.paste(ImageOps.contain(after, (256, 256)), (260, 0))
+    if why:
+        return strip, why
+    return strip, "框裡抹掉 %.0f %%（眼睛、眉毛、嘴巴換成旁邊的膚色）。只有精修用的那份照片會改，原圖不動。" % (100 * frac)
+
+
+def flatten_image_file(gid, tap, pct):
+    """送出前：抹平的那張存成暫存檔（背景工作會再複製一份）。不行 → gr.Error。"""
+    out, _box, _frac, why = flatten_for(gid, tap, pct)
+    if why:
+        raise gr.Error(why)
+    tmp = os.path.join(OUT_DIR, "_tmp", "flat")
+    os.makedirs(tmp, exist_ok=True)
+    p = os.path.join(tmp, "%s-%d.png" % (gid, int(time.time() * 1000)))
+    out.save(p)
+    return p
+
+
+def flatten_open(gid, on):
+    """勾了「先抹平」→ 顯示這筆的去背圖（點臉的位置）。"""
+    if not on or not gid:
+        return gr.update(visible=False), gr.update(value=None), None, None, ""
+    d = store.entry_dir(OUT_DIR, gid)
+    p = os.path.join(d, "cutout.png") if d else None
+    if not p or not os.path.exists(p):
+        return gr.update(visible=True), gr.update(value=None), None, None, "這筆沒有存去背圖"
+    return gr.update(visible=True), gr.update(value=p), None, None, "在照片上點一下臉的中間。"
+
+
+def flatten_tap(gid, pct, evt: gr.SelectData):
+    tap = list(evt.index)[:2] if evt is not None and evt.index is not None else None
+    im, md = flatten_preview(gid, tap, pct)
+    return tap, im, md
 
 
 def refine_current(gid, longest_mm, progress=gr.Progress()):
@@ -2392,6 +2922,8 @@ def caption(meta):
         s = ("自動★ · " if meta["auto"].get("best") else "自動 · ") + s
     if (meta.get("params") or {}).get("preset") == "ultra":
         s = "超細 · " + s
+    if meta.get("facefix"):
+        s = "修平 · " + s
     if meta.get("candidate"):
         s = "候選 · " + s
     if meta.get("favorite"):
@@ -2553,6 +3085,8 @@ def detail_md(meta):
         lines.append("- 同一組：`%s`" % meta["group"])
     if meta.get("auto"):
         lines.append(auto_md_detail(meta))
+    if meta.get("facefix"):
+        lines.append("- 臉部修平自 `%s`：%s" % (meta["facefix"].get("from"), facefix_md_line(meta)))
     if meta.get("redecode"):
         lines.append("- 再細一級自 `%s`（同一個形狀，網格 %s）：%s" % (meta["redecode"].get("from"),
                                                        meta["redecode"].get("octree"), meta["redecode"].get("why", "")))
@@ -2817,6 +3351,7 @@ JOB_KINDS = {
     "auto": ("auto_job", "single"), "auto_promote": ("auto_promote_job", "single"),
     "auto_extend": ("auto_extend_job", "single"),
     "ultra": ("ultra_current", "single"), "gultra": ("gallery_ultra", "gallery"),     # 二次精修（超細）
+    "facefix": ("facefix_current", "single"), "gfacefix": ("gallery_facefix", "gallery"),   # 第六輪：臉部修平
 }
 TAB_SLOTS = {"single": ("single",), "multi": ("multi",), "text": ("t2i", "t3d"), "gallery": ("gallery",)}
 TAB_ZH = {"single": "單張圖片", "multi": "多張圖片", "t2i": "文字轉 3D", "t3d": "文字轉 3D", "gallery": "作品庫"}
@@ -2997,17 +3532,29 @@ def _ultra_check(gid):
     return meta
 
 
-def submit_ultra(gid, longest_mm, b_state=None):
+def _flat_files(gid, flat, flat_tap, flat_pct):
+    """「先把臉上的彩繪抹平再精修」（FLATTEN_PAINT_ON 才有）：勾了 → 抹平的那張當精修的輸入。"""
+    if not (FLATTEN_PAINT_ON and flat):
+        return None
+    if not flat_tap:
+        raise gr.Error("勾了「先抹平」：先在照片上點一下臉的中間")
+    return {"image": flatten_image_file(gid, flat_tap, flat_pct or 12)}
+
+
+def submit_ultra(gid, longest_mm, b_state=None, flat=False, flat_tap=None, flat_pct=None):
     """單張分頁的「二次精修（超細）」：排一個工作就回來（約 7 分鐘，可以離開網頁）。"""
     meta = _ultra_check(gid)
     title = "二次精修（超細）・%s 種子 %s" % (meta.get("model_label", ""), (meta.get("params") or {}).get("seed", "?"))
-    return _accepted("ultra", title, {"gid": gid, "longest_mm": longest_mm},
-                     extra={"ctx": b_state if isinstance(b_state, dict) else None})
+    files = _flat_files(gid, flat, flat_tap, flat_pct)
+    return _accepted("ultra", title + ("（先抹平彩繪）" if files else ""), {"gid": gid, "longest_mm": longest_mm},
+                     files=files, extra={"ctx": b_state if isinstance(b_state, dict) else None})
 
 
-def submit_gultra(gid, mm):
+def submit_gultra(gid, mm, flat=False, flat_tap=None, flat_pct=None):
     meta = _ultra_check(gid)
-    return _accepted("gultra", "二次精修（超細）・%s（%s）" % (meta.get("model_label", ""), gid), {"gid": gid, "mm": mm})
+    files = _flat_files(gid, flat, flat_tap, flat_pct)
+    return _accepted("gultra", "二次精修（超細）・%s（%s）%s" % (meta.get("model_label", ""), gid, "（先抹平彩繪）" if files else ""),
+                     {"gid": gid, "mm": mm}, files=files)
 
 
 def submit_multi(front, left, back, right, faces, longest_mm, steps, guidance, octree, seed, random_seed,
@@ -3364,11 +3911,12 @@ def render_gallery(_sig, model, fav_only, limit, selidx, seen):
     if not fresh or job["status"] != "done":
         return tuple(gallery_refresh(model, fav_only, limit, selidx)) + (new_seen,)
     p = job_payload(job)
-    if job["kind"] in ("grefine", "gredecode", "gultra"):
+    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix"):
         nid = (job.get("entries") or [None])[0]
         ids = gallery_list(model, fav_only, limit)[1]
         pos = ids.index(nid) if nid in ids else 0      # 新的一筆通常是第一個（同一秒建的就不一定）
-        done = {"gredecode": "再細一級做好了", "gultra": "二次精修（超細）做好了"}.get(job["kind"], "用精細模式重做好了")
+        done = {"gredecode": "再細一級做好了", "gultra": "二次精修（超細）做好了",
+                "gfacefix": "臉部修平做好了"}.get(job["kind"], "用精細模式重做好了")
         out = list(gallery_refresh(model, fav_only, limit, pos, note="\n\n（%s，這是新的一筆）" % done))
         out[0] = gr.update(value=out[0], selected_index=pos)
         return tuple(out) + (new_seen,)
@@ -3514,7 +4062,7 @@ def history_open(val, model, fav_only, limit):
 
 # ── 一件作品打包下載 ──
 
-ZIP_SKIP = ("preview.glb",)
+ZIP_SKIP = ("preview.glb", "facefix-front.jpg")
 
 
 def gallery_zip(gid):
@@ -4067,6 +4615,68 @@ def gallery_foot():
             "先在電腦跑 `fetch.ps1` 下載。\n%s\n" % (OUT_DIR, rate))
 
 
+def round6_block(pre):
+    """第六輪的控制項（單張分頁、作品庫各一份；pre = elem_id 前綴）：換個種子再精修、抹平彩繪（FLATTEN_PAINT_ON 才看得到）、
+    臉部修平（收合的一格）、修平的結果和前後比較圖。回傳 dict。"""
+    w = {}
+    w["reroll"] = gr.Button("換個種子再精修一次", size="sm", visible=False, elem_id=pre + "reroll-btn")
+    w["reroll_md"] = gr.Markdown(visible=False, elem_classes="plan", elem_id=pre + "reroll-md")
+    w["flat_cb"] = gr.Checkbox(value=False, visible=False, elem_id=pre + "flat-cb",
+                               label="先把臉上的彩繪抹平再精修（避免眼睛、嘴巴被刻成凹痕）")
+    with gr.Column(visible=False) as w["flat_col"]:
+        w["flat_img"] = gr.Image(label="照片：點一下臉的中間", interactive=False, height=300, elem_id=pre + "flat-img")
+        w["flat_pct"] = gr.Slider(5, 30, value=12, step=1, label="框的大小（%，照片裡主體的長邊）")
+        w["flat_prev"] = gr.Image(label="抹平前後（左：原本，右：抹平；只有精修用的那份會改）", interactive=False,
+                                  height=180)
+        w["flat_md"] = gr.Markdown(elem_classes="plan")
+    w["flat_tap"] = gr.State(None)
+    with gr.Accordion("臉部修平（把刻進去的眼睛、嘴巴填平）", open=False, visible=False,
+                      elem_id=pre + "ff-acc") as w["ff_acc"]:
+        gr.Markdown(FACEFIX_ABOUT, elem_classes="plan")
+        w["ff_img"] = gr.Image(label="正面圖：點一下臉的中間", interactive=False, elem_id=pre + "ff-img",
+                               show_download_button=False)
+        w["ff_hint"] = gr.Markdown(elem_classes="plan", elem_id=pre + "ff-hint")
+        lo, hi, dflt = facefix.RADIUS_PCT
+        w["ff_r"] = gr.Slider(lo, hi, value=dflt, step=1, label="範圍（%）",
+                              elem_id=pre + "ff-r")
+        w["ff_str"] = gr.Radio(FACEFIX_STRENGTH, value="normal", label="力度", elem_id=pre + "ff-str")
+        w["ff_mode"] = gr.Radio(FACEFIX_MODES, value="fill", label="方式", elem_id=pre + "ff-mode")
+        w["ff_btn"] = gr.Button("修平，存成新的一件", variant="primary", size="sm", elem_id=pre + "ff-btn")
+    w["ff_tap"] = gr.State(None)
+    w["ff_res"] = gr.Markdown(visible=False, elem_classes="plan", elem_id=pre + "ff-res")
+    w["ff_cmp"] = gr.Image(label="臉部修平前後（左：修平前，右：修平後；放大點的地方）", interactive=False,
+                           visible=False, elem_id=pre + "ff-cmp")
+    return w
+
+
+def round6_outputs(w):
+    """entry_extras 第 6 個以後的輸出（順序要跟 entry_extras 一樣）。"""
+    return [w["ff_acc"], w["ff_img"], w["ff_hint"], w["ff_tap"], w["ff_res"], w["ff_cmp"], w["reroll"], w["reroll_md"],
+            w["flat_cb"], w["flat_col"]]
+
+
+def round6_wire(w, gid, mm, tick_out, sub, ctx=None):
+    """接線：gid = 目前作品的元件，mm = 列印尺寸的元件；ctx（單張分頁的 b_state）。"""
+    single = ctx is not None
+    w["ff_acc"].expand(facefix_open, gid, [w["ff_img"], w["ff_tap"], w["ff_hint"]], show_progress="hidden")
+    w["ff_img"].select(facefix_tap, [gid, w["ff_r"]], [w["ff_img"], w["ff_tap"], w["ff_hint"]], concurrency_id="cpu")
+    w["ff_r"].release(facefix_radius, [gid, w["ff_tap"], w["ff_r"]], w["ff_img"], concurrency_id="cpu")
+    ff_in = [gid, w["ff_tap"], w["ff_r"], w["ff_str"], w["ff_mode"], mm]
+    if single:
+        w["ff_btn"].click(submit_facefix, ff_in + [ctx], tick_out, **sub)
+        w["reroll"].click(submit_reroll, [gid, mm, ctx], tick_out, **sub)
+    else:
+        w["ff_btn"].click(submit_gfacefix, ff_in, tick_out, **sub)
+        w["reroll"].click(submit_greroll, [gid, mm], tick_out, **sub)
+    w["flat_cb"].change(flatten_open, [gid, w["flat_cb"]],
+                        [w["flat_col"], w["flat_img"], w["flat_tap"], w["flat_prev"], w["flat_md"]],
+                        show_progress="hidden")
+    w["flat_img"].select(flatten_tap, [gid, w["flat_pct"]], [w["flat_tap"], w["flat_prev"], w["flat_md"]],
+                         concurrency_id="cpu")
+    w["flat_pct"].release(flatten_preview, [gid, w["flat_tap"], w["flat_pct"]], [w["flat_prev"], w["flat_md"]],
+                          concurrency_id="cpu")
+
+
 def output_block():
     view = gr.Model3D(label="預覽（可旋轉）", height=380, clear_color=[0.92, 0.92, 0.92, 1.0])
     files = gr.File(label="下載（.glb 模型、.stl 列印用）", file_count="multiple")
@@ -4416,6 +5026,7 @@ def build_ui():
                         ultra_md = gr.Markdown(visible=False, elem_classes="plan", elem_id="ultra-md")
                         ultra_cmp = gr.Image(label="二次精修前後（左：原本，右：超細；放大頭部那一半）", interactive=False,
                                              visible=False, elem_id="ultra-cmp")
+                        r6 = round6_block("")
                         detail_img = gr.Image(label="細節圖（用完整的網格算的，不是手機預覽）", interactive=False,
                                               visible=False, elem_id="detail-img")
                         cmp_pick = gr.Radio([], label="比較：看哪一個", visible=False)
@@ -4582,6 +5193,7 @@ def build_ui():
                     g_ultra_md = gr.Markdown(visible=False, elem_classes="plan", elem_id="g-ultra-md")
                     g_ultra_cmp = gr.Image(label="二次精修前後（左：原本，右：超細；放大頭部那一半）", interactive=False,
                                            visible=False, elem_id="g-ultra-cmp")
+                    g_r6 = round6_block("g-")
                     g_detail_img = gr.Image(label="細節圖（用完整的網格算的，不是手機預覽）", interactive=False,
                                             visible=False)
                     with gr.Row():
@@ -4660,11 +5272,14 @@ def build_ui():
         g_refine.click(submit_grefine, [g_sel, g_mm], tick_out, **sub)
         g_finer.click(submit_gredecode, [g_sel, g_mm], tick_out, **sub)
         finer_btn.click(submit_redecode, refine_in, tick_out, **sub)
-        ultra_btn.click(submit_ultra, refine_in, tick_out, **sub)
-        g_ultra.click(submit_gultra, [g_sel, g_mm], tick_out, **sub)
-        extras_out = [detail_img, finer_btn, ultra_btn, ultra_md, ultra_cmp]
+        ultra_btn.click(submit_ultra, refine_in + [r6["flat_cb"], r6["flat_tap"], r6["flat_pct"]], tick_out, **sub)
+        g_ultra.click(submit_gultra, [g_sel, g_mm, g_r6["flat_cb"], g_r6["flat_tap"], g_r6["flat_pct"]], tick_out, **sub)
+        extras_out = [detail_img, finer_btn, ultra_btn, ultra_md, ultra_cmp] + round6_outputs(r6)
         cur_gid.change(entry_extras, cur_gid, extras_out, **quiet)
-        g_sel.change(entry_extras, g_sel, [g_detail_img, g_finer, g_ultra, g_ultra_md, g_ultra_cmp], **quiet)
+        g_sel.change(entry_extras, g_sel, [g_detail_img, g_finer, g_ultra, g_ultra_md, g_ultra_cmp] + round6_outputs(g_r6),
+                     **quiet)
+        round6_wire(r6, cur_gid, longest, tick_out, sub, ctx=b_state)
+        round6_wire(g_r6, g_sel, g_mm, tick_out, sub)
         g_an_btn.click(submit_analyse, [g_sel, g_mm], tick_out, **sub)
         # 精修的把關沒過時目前的作品不變（cur_gid 沒變）：畫完再更新一次比較圖
         sig["single"].change(render_single, [sig["single"], img], single_out + [img], **quiet).then(
@@ -4744,20 +5359,37 @@ def multi_values(ui):
 
 def entry_extras(gid):
     """目前這件作品的細節圖、「再細一級」鈕、「二次精修（超細）」鈕＋說明、精修前後比較圖
-    （單張分頁、作品庫共用；目前的作品一換就更新）。"""
+    （單張分頁、作品庫共用；目前的作品一換就更新）。
+    第六輪接在後面（round6_outputs 的順序）：臉部修平那一格、正面圖、提示、點的位置、修平結果、修平前後、
+    換個種子再精修鈕＋說明、抹平彩繪的勾選、抹平那一區。"""
     d, meta, _ = _detail(gid) if gid else (None, None, None)
+    off_img = gr.update(value=None, visible=False)
+    off_md = gr.update(value="", visible=False)
     if not meta:
-        return gr.update(value=None, visible=False), _hide(), _hide(), gr.update(value="", visible=False), \
-            gr.update(value=None, visible=False)
+        return (off_img, _hide(), _hide(), off_md, off_img,
+                gr.update(visible=False, open=False), gr.update(value=None), "", None, off_md, off_img,
+                _hide(), off_md, gr.update(value=False, visible=False), _hide())
     det = meta["files"].get("detail")
     p = os.path.join(d, det) if det else None
     img = gr.update(value=p, visible=True) if p and os.path.exists(p) else gr.update(value=None, visible=False)
     can_u = REFINE_OK and can_ultra(meta, d)[0]
     plan = ultra_plan_md(meta)
     cmp_path = ultra_compare(meta, d)
+    # 第六輪：臉部修平（正面圖打開那一格才畫）、換個種子再精修、抹平彩繪
+    can_ff = can_facefix(meta, d)[0]
+    front = os.path.join(d, "facefix-front.jpg")
+    ff_res = facefix_status_md(meta)
+    ff_cmp = facefix_compare(meta, d)
+    rr = reroll_plan_md(meta)
     return (img, gr.update(visible=can_redecode(meta, d)), gr.update(visible=can_u),
             gr.update(value=plan, visible=bool(plan)),
-            gr.update(value=cmp_path, visible=True) if cmp_path else gr.update(value=None, visible=False))
+            gr.update(value=cmp_path, visible=True) if cmp_path else gr.update(value=None, visible=False),
+            gr.update(visible=can_ff, open=False), gr.update(value=front if os.path.exists(front) else None),
+            "點一下臉的中間。", None,
+            gr.update(value=ff_res, visible=bool(ff_res)),
+            gr.update(value=ff_cmp, visible=True) if ff_cmp else off_img,
+            gr.update(visible=bool(rr)), gr.update(value=rr, visible=bool(rr)),
+            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide())
 
 
 def ultra_compare(meta, d=None):
