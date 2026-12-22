@@ -23,6 +23,9 @@
 - **文字 → 3D**：Z-Image-Turbo 先畫圖（可用中文描述），再轉 3D。
 - **自動優化**：自動試幾個隨機種子，把每個結果轉回正面跟照片比輪廓、打分數，留最像的那個。
 - **二次精修（超細）**：把第一次的結果和同一張照片交給 UltraShape 再算一次細節（臉、頭髮、衣服皺褶這類東西是在這一步出來的）。
+  不滿意可以「換個種子再精修一次」（同一個形狀、換一組亂數，兩件都留著自己挑）。
+- **臉部修平**：二次精修有時會把「畫」在臉上的眼睛、嘴巴刻成凹痕（像面具）。在正面圖上點一下臉，
+  只在那個範圍裡把凹下去的地方填平，鼻子、嘴唇這些凸出來的不動；不用顯卡，存成新的一件（原本那件留著）。
 - **列印前整理**：簡化面數、補洞、去掉漂浮碎塊和內層殼、縮放到指定尺寸、底部貼平，輸出封閉的 STL；
   另外有壁厚分析、超過印表機尺寸時切成兩半加定位銷。
 - **背景工作**：按下生成之後可以切到別的 App、關螢幕、關網頁，伺服器照樣做完；回來會自動接上進度。
@@ -130,7 +133,20 @@ flowchart LR
   網頁每兩秒問一次進度，所以瀏覽器斷線、重新整理、甚至程式重開都接得回來。
 - **第三方模型的程式碼版本都固定**在特定 commit，並且有一份「上游合約」檢查（讀原始碼，不執行）：我們呼叫的函式名稱、參數順序有變就會被自我檢查抓到。
 
-更細的設計紀錄在 [docs/](docs/)（英文）：`spec.md`、`spec-tier2.md`、`spec-round4.md`、`spec-jobs.md`、`spec-round5.md`，每份最上面列了實作跟設計不同的地方。
+### 跟 Tripo 比
+
+Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論文和開源版本，所以下面是「公開資料能看出來的」，不是 Tripo 的內部做法：
+
+- **形狀用很細的格子算**：他們自己說 Tripo 3.0 是建在 SparseFlex（只在表面附近、1024³ 的稀疏格子）上；邊角銳利主要靠這個。
+  我們的模型（Hunyuan3D-2.1、UltraShape）是用幾千到幾萬個潛在向量描述整個形狀，邊角天生比較圓。
+- **有上色**：上了色的模型，眼睛是「畫」出來的，看起來就是一張臉；我們只有灰色的形狀，畫在臉上的眼睛會被精修模型當成凹凸刻進去。
+- **資料**：商業團隊整理了大量（包括很多公仔、角色的）3D 資料，這個沒辦法用程式補。
+
+這一輪做的：**臉部修平**（把刻出來的凹痕填平，只動你點的範圍）、**換個種子再精修**、二次精修前說明「照片裡主體有多大」（照片太小是最便宜就能改善的地方）。
+另一個邊角比較銳利的精修模型（Direct3D-V3）和「只給看的上色」要先在顯卡上試過（`docs/spec-round6.md` §8）才會決定做不做。
+**這些都不會讓模型變聰明**，背面一樣是猜的。
+
+更細的設計紀錄在 [docs/](docs/)（英文）：`spec.md`、`spec-tier2.md`、`spec-round4.md`、`spec-jobs.md`、`spec-round5.md`、`spec-round6.md`，每份最上面列了實作跟設計不同的地方。
 
 ## 環境與裝置需求
 
@@ -213,16 +229,17 @@ flowchart LR
 - 背面是模型猜的；單張照片看不到的地方不會是對的。
 - 細長的東西（桿子、鏈條、帶子）容易太薄，列印前要看壁厚分析。
 - 跟商用服務比：姿勢和大形狀接近，硬表面的銳利邊角和整體乾淨程度有差距。
-- 二次精修有時會把畫在表面上的圖案（例如動畫角色的眼睛）刻成凹凸。
+- 二次精修有時會把畫在表面上的圖案（例如動畫角色的眼睛）刻成凹凸：臉上的可以用「臉部修平」填平（只填凹的、只動點的範圍），
+  不會幫你雕出眼睛；其他地方的圖案目前沒有工具。
 
 ## 專案結構
 
 ```
 pod/            在伺服器上跑的全部程式（網頁 app.py、背景工作 jobs.py、顯卡排程 gpu_arbiter.py、
-                前處理 preprocess.py、列印整理 printprep.py、評分 score.py、自動優化 autoopt.py、
+                前處理 preprocess.py、列印整理 printprep.py、評分 score.py、自動優化 autoopt.py、臉部修平 facefix.py、
                 各模型的背景程式 worker_*.py、安裝 setup.sh／install.sh、自我檢查 doctor.py …）
-tests/          tests/test_fake.py：不需要顯卡的測試（116 個）
-tools/          tools/check-ps.ps1（檢查 PowerShell 腳本）、tools/r5/（上顯卡的實驗腳本）
+tests/          tests/test_fake.py：不需要顯卡的測試（122 個）
+tools/          tools/check-ps.ps1（檢查 PowerShell 腳本）、tools/r5/、tools/r6/（上顯卡的實驗腳本）
 docs/           使用手冊 manual.md、設計紀錄 spec*.md、實測數字 gpu-results-*.md
 start.ps1       Windows：上傳、安裝、啟動
 fetch.ps1       Windows：下載作品庫或紀錄包
@@ -234,8 +251,9 @@ fetch.ps1       Windows：下載作品庫或紀錄包
 
 ```bash
 python -m venv venv && venv/bin/pip install "gradio==5.50.0" trimesh "numpy<2" scipy scikit-image opencv-python-headless \
-    pymeshlab pymeshfix manifold3d pillow torch
-venv/bin/python tests/test_fake.py        # 116 個測試，約 7 分鐘；不會連任何外部服務
+    pymeshlab pymeshfix "manifold3d==3.5.4" pillow torch
+# 版本最好跟 pod/setup.sh 的 pins-a.txt 一樣（有一個測試會比對）；Linux 上 pymeshlab 要 libOpenGL.so.0（apt-get install libopengl0）
+venv/bin/python tests/test_fake.py        # 122 個測試，約 9 分鐘；不會連任何外部服務
 ```
 
 改了 `pod/` 之後請跑完測試，並用手機尺寸實際點過一次假模式的網頁。

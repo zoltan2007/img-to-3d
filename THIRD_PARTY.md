@@ -53,6 +53,20 @@ list is a convenience, not legal advice.
 | NumPy、SciPy、scikit-image、OpenCV、Pillow | BSD／Apache／HPND 系列 | — |
 | spandrel、kornia、timm、einops、omegaconf、pytorch-lightning | MIT／Apache-2.0 | — |
 
+## 只在上顯卡的實驗裡用（第六輪，`tools/r6/`；安裝腳本不會裝）
+
+`tools/r6/README.md` 的比較是手動在 Pod 上跑的，會另外下載下面這些。網頁本身目前不用它們；比較通過、做成正式功能時，
+這一段會改寫成上面的表格（權重的授權照模型卡的原文抄）。
+
+| 名稱 | 來源 | 授權 | 要注意的 |
+|---|---|---|---|
+| Direct3D-V3 1.1 | [DreamTechAI/Direct3D-V3](https://github.com/DreamTechAI/Direct3D-V3)（固定 commit `9429fd8`），權重 `wushuang98/Direct3D-V3-1.1` | 程式 MIT；權重的授權**還沒讀過模型卡**（第三方說是 MIT，實驗時抄原文） | 讀圖用的 DINOv3（哪一個型號實驗時記下來）是 Meta 自己的授權，要在 Hugging Face 同意；上游預設流程裡的 Qwen 圖片編輯（研究用授權）**不用** |
+| Hunyuan3D-2.0 Paint（turbo）＋去光影模型 | [Tencent-Hunyuan/Hunyuan3D-2](https://github.com/Tencent-Hunyuan/Hunyuan3D-2)（已經裝好的同一個 commit），權重 `tencent/Hunyuan3D-2` 的 `hunyuan3d-paint-v2-0-turbo`、`hunyuan3d-delight-v2-0` | 騰訊混元 3D 2.0 社群授權 | **不適用於歐盟、英國、南韓**；商用有條件；它的兩個編譯擴充（`custom_rasterizer`、`differentiable_renderer`）在同一個儲存庫、同一份授權 |
+| xatlas、pygltflib、pybind11 | PyPI | MIT、MIT、BSD-3-Clause | 上色實驗才裝 |
+
+`tools/r6/r6_d3d.py`、`r6_paint.py` 是照上游範例腳本的呼叫順序寫的包裝程式；`pod/facefix.py`（臉部修平）、
+`pod/preprocess.py` 的 `flatten_paint`（用 OpenCV 的 inpaint）是這個專案自己的程式。
+
 ## 衍生的部分
 
 - `pod/hy21.py` 的 `HierDecoder`（只在表面附近計算的解碼器）做的事情跟 Hunyuan3D 裡的 `HierarchicalVolumeDecoding` 一樣，
