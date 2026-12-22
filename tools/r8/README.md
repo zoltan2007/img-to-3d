@@ -16,7 +16,7 @@ sharpen a wrong shape. More refinement seeds (round 7) cannot fix that.
 | flat back of the head → round (before the hat goes on) | `skull.py` |
 | dent in the hat → filled towards its convex hull, outline in the photo unchanged | `hatfill.py` |
 | the refiner scales and shifts its output by a few percent: register it back | `icp.py` |
-| hair from the refined head, face and hat from the unrefined one | `patchwork.py` |
+| hair from the refined head, face, hat and the two torn hat corners from the unrefined one; the shift that lays one surface on the other is smoothed over the neighbours (else torn faces), face region deep enough (else a see-through sliver beside the eye) | `patchwork.py` |
 | ledge between the new neck and the body's collar | `collar.py` (leaves voxel steps); better: `neckband.py`, one even curve from the collar up into the hair |
 | back and side views drawn by an image model (a guess, not the real object) | `backview.py` (GPU) |
 | photo + drawn views → multi-view generator | `mvgen.py` (GPU) |
@@ -26,7 +26,6 @@ sharpen a wrong shape. More refinement seeds (round 7) cannot fix that.
 | place any other part (lamp, trouser leg) from where its crop was in the photo | `partfit.py` |
 | swap a prop: old one off, new one on the boom, regular pattern (honeycomb) cut as geometry | `lampjoin.py` |
 | torn cloth patches on the hat: lumps cut off, hat surface continued smoothly, hole / laces / frayed rim drawn from curves read off the photo, worked on in a turned frame so the side faces the viewer | `hatpatch.py` |
-| see-through sliver between cheek and hair, filled from behind only | `gapfill.py` |
 | cloth: keep the body's shape, take the folds from the separate part, threads / hem / seam / weave from the photo | `legrelief.py` |
 
 Seen on the one test figure: refinement makes hair crisp but puts small features (mouth, emblem, one eye) in the wrong
