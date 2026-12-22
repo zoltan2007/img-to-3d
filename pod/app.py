@@ -1815,7 +1815,8 @@ def ultra_plan_md(meta):
         extra += "（草稿比較粗，先用精細做一次再精修比較好）"
     px = subject_px_line(subject_px(store.entry_dir(OUT_DIR, meta["id"])))
     return ("**二次精修（超細）**：用同一張照片、另一個專門補細節的模型，在這個形狀上再算一次細節"
-            "（不是模型學會了什麼）。%s。整張顯卡都要用，這段時間不能做別的。原本這件會留著，做好會並排比較。%s%s%s"
+            "（不是模型學會了什麼）。%s。整張顯卡都要用，這段時間不能做別的。原本這件會留著，做好會並排比較。"
+            "偶爾會跑掉（憑空長出東西），量到就自動換種子重做一次，時間加倍。%s%s%s"
             % (t, ("（%s）" % note) if note else "", extra, ("\n\n" + px) if px else ""))
 
 
@@ -1992,6 +1993,43 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
     return view, files, info, nmeta["id"], verdict
 
 
+REFINE_TRIES = 2       # 精修跑掉時最多做幾次（第一次＋自動換種子重做）。實機（2026-12-22）同一個公仔 6 次裡有 2 次跑掉
+
+
+def _drifted(meta):
+    dr = ((meta or {}).get("ultra") or {}).get("drift") or {}
+    return max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > float(score_cfg()["guard_drift"])
+
+
+def refine_retry(gid, longest_mm=None, progress=None, auto=None, seed=None, engine=None, image=None):
+    """refine_ultra，但結果「跑掉」（憑空長東西、少一塊）就自動換下一個種子再做一次。其他原因沒過的不重做。
+    跑掉的那件留在作品庫當候選。回傳跟 refine_ultra 一樣；兩次都跑掉 → 回傳最後那次（verdict = worse）。"""
+    prog = progress or (lambda *a, **k: None)
+    out = refine_ultra(gid, longest_mm, progress, auto=auto, seed=seed, engine=engine, image=image)
+    for k in range(1, REFINE_TRIES):
+        first = _detail(out[3])[1]
+        if out[4] == "better" or not _drifted(first):
+            return out
+        nxt = (int(first["ultra"]["seed"]) + 1) % 2**31
+        log("二次精修跑掉（種子 %s，%s）→ 換種子 %d 再做一次" % (first["ultra"]["seed"], first["ultra"]["drift"], nxt))
+
+        def again(f, desc="", _k=k):
+            prog(f, desc="第 %d 次（上一次跑掉，換了種子）%s" % (_k + 1, desc or ""))
+        try:
+            new = refine_ultra(gid, longest_mm, again, auto=auto, seed=nxt, engine=engine, image=image)
+        except Exception as e:   # noqa: BLE001 — 重做失敗：第一次的結果還在，不要整個當失敗
+            log("換種子重做失敗，留第一次的：%r" % e)
+            return out
+        nd, nm, _ = _detail(new[3])
+        if nm:
+            nm["ultra"]["retry_of"] = {"gid": out[3], "seed": first["ultra"]["seed"]}
+            store.write_meta(nd, nm)
+            new = new[:2] + (new[2] + "\n\n第一次精修（種子 %s）跑掉了，自動換了種子重做；第一次那件在作品庫當候選。"
+                             % first["ultra"]["seed"],) + new[3:]
+        out = new
+    return out
+
+
 def ultra_md_line(meta):
     """作品說明裡二次精修的那一段（新的一筆用）。"""
     u = meta.get("ultra") or {}
@@ -2002,6 +2040,8 @@ def ultra_md_line(meta):
     bits = ["latent %s、網格 %s、%s 步" % (format(int(st.get("num_latents") or 0), ","), st.get("octree"), st.get("steps"))]
     if u.get("reroll"):
         bits.append("換了種子（%s）" % u.get("seed"))
+    if u.get("retry_of"):
+        bits.append("第一次跑掉，自動重做的")
     if u.get("image") == "flattened":
         bits.append("用的是抹平臉上彩繪的照片")
     if u.get("lowered") == "oom":
@@ -2022,7 +2062,7 @@ def refine_cli(gid):
     """app.py --refine <作品編號>：跟網頁的按鈕同一個函式。回傳結束代碼。"""
     t0 = time.time()
     try:
-        _v, _f, info, nid, verdict = refine_ultra(gid, None, lambda f, desc="": log("%3.0f%% %s" % (100 * f, desc)))
+        _v, _f, info, nid, verdict = refine_retry(gid, None, lambda f, desc="": log("%3.0f%% %s" % (100 * f, desc)))
     except Exception as e:   # noqa: BLE001
         print("二次精修失敗：%s" % job_error_text(e), flush=True)
         return 1
@@ -2044,7 +2084,7 @@ def ultra_current(gid, longest_mm, seed=None, engine=None, image=None, progress=
     t0 = time.time()
     try:
         with busy():
-            view, files, info, nid, verdict = refine_ultra(gid, longest_mm, progress, seed=seed, engine=engine,
+            view, files, info, nid, verdict = refine_retry(gid, longest_mm, progress, seed=seed, engine=engine,
                                                            image=image)
     except Exception as e:
         note_fail(t0, "二次精修（超細）", e)
@@ -2064,7 +2104,7 @@ def gallery_ultra(gid, mm, seed=None, engine=None, image=None, progress=gr.Progr
     t0 = time.time()
     try:
         with busy():
-            _v, _f, _i, nid, _verdict = refine_ultra(gid, mm, progress, seed=seed, engine=engine, image=image)
+            _v, _f, _i, nid, _verdict = refine_retry(gid, mm, progress, seed=seed, engine=engine, image=image)
     except Exception as e:
         note_fail(t0, "二次精修（超細）", e)
         raise
@@ -4207,7 +4247,7 @@ class _AutoAPI(object):
             c = autoopt._cand(run, k) or {}
             auto = {"run": run["id"], "rung": "ultra", "cand": int(k or 0), "seed": c.get("seed"), "best": False,
                     "tried": sum(1 for x in run["cands"] if x.get("status") == "done"), "stop": run.get("stop")}
-        return refine_ultra(gid, (run or {}).get("print", {}).get("longest"), progress, auto=auto)[3]
+        return refine_retry(gid, (run or {}).get("print", {}).get("longest"), progress, auto=auto)[3]
 
     def empty_cache(self):
         if ARB is not None:

@@ -215,7 +215,13 @@ def run_fake(req, progress):
     v = v + m.vertex_normals * bump[:, None]
     if os.environ.get("IMG3D_FAKE_REFINE_DRIFT") == "1":
         v = v * np.array([1.25, 1.0, 1.0])
-    out = trimesh.Trimesh(v, m.faces, process=False)
+    faces = np.asarray(m.faces)
+    if str(req.get("seed")) in os.environ.get("IMG3D_FAKE_REFINE_BLOB_SEEDS", "").split(","):
+        b = trimesh.creation.icosphere(3, 0.22)                 # 這幾個種子會「跑掉」：憑空長出一塊
+        b.apply_translation(v[int(np.argmax(v[:, 1]))] + np.array([0.0, 0.05, 0.0]))
+        faces = np.vstack([faces, np.asarray(b.faces) + len(v)])
+        v = np.vstack([v, np.asarray(b.vertices)])
+    out = trimesh.Trimesh(v, faces, process=False)
     # 真的輸出不封閉（實驗 R1：386 萬面、不封閉）：挖幾個小洞
     keep = np.ones(len(out.faces), bool)
     keep[:: max(1, len(out.faces) // 6)] = False

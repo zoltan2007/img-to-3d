@@ -1641,6 +1641,33 @@ def test_refine_drift_guard():
     assert v == "worse" and "不見了" in why, why
 
 
+def test_refine_retry_on_drift():
+    """精修跑掉 → 自動換種子重做一次；跑掉那件留著當候選。兩次都跑掉 → worse；沒跑掉 → 只做一次。"""
+    app = _ultra_app("ultra-retry")
+    gid = _ultra_src(app, faces=30000)                     # 種子 44
+    n0 = len(store.list_entries(app.OUT_DIR))
+    try:
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44")
+        seen = []
+        _v, _f, info, nid, verdict = app.refine_retry(gid, 80, lambda f, desc="": seen.append(desc))
+        m = store.read_meta(store.entry_dir(app.OUT_DIR, nid))
+        assert verdict == "better" and m["ultra"]["seed"] == 45 and not m["candidate"], m["ultra"]
+        first = store.read_meta(store.entry_dir(app.OUT_DIR, m["ultra"]["retry_of"]["gid"]))
+        assert first["candidate"] and first["ultra"]["verdict"] == "worse" and first["ultra"]["drift"]["new"] > 0.003
+        assert "自動換了種子" in info and "自動重做" in app.ultra_md_line(m) and any("第 2 次" in x for x in seen)
+        assert len(store.list_entries(app.OUT_DIR)) == n0 + 2
+        src = store.read_meta(store.entry_dir(app.OUT_DIR, gid))
+        assert src["ultra_last"]["gid"] == nid
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45")      # 兩次都跑掉：不會一直試下去
+        assert app.refine_retry(gid, 80)[4] == "worse"
+        assert len(store.list_entries(app.OUT_DIR)) == n0 + 4
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+        assert app.refine_retry(gid, 80)[4] == "better"
+        assert len(store.list_entries(app.OUT_DIR)) == n0 + 5, "沒跑掉只做一次"
+    finally:
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+
+
 def test_meshfix_keeps_separate_parts():
     """實機（2026-12-22）：MeshFix 只留最大的一塊，沒連在一起的燈不見了。要一塊一塊修，完好的不動。"""
     import printprep as pp
