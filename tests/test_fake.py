@@ -5118,6 +5118,212 @@ def test_refine_run_unchanged():
         w.stop()
 
 
+def _r7_head(seed, strap=False, blob=False):
+    """合成的頭（半徑 1）：鼻子＋12 個跟種子有關的小起伏；strap = 前面橫一條、blob = 頭上長出一大塊（spec-round7 的原型）。"""
+    import trimesh
+    rng = np.random.default_rng(seed)
+    m = trimesh.creation.icosphere(5, 1.0)
+    n = m.vertices / np.linalg.norm(m.vertices, axis=1, keepdims=True)
+
+    def bump(c, s, a):
+        c = np.asarray(c, float) / np.linalg.norm(c)
+        return a * np.exp(-((n - c) ** 2).sum(1) / (2 * s * s))
+    r = 1 + bump([0, -0.1, 1], 0.12, 0.16 + 0.03 * rng.standard_normal())
+    for _ in range(12):
+        r += bump(rng.standard_normal(3), 0.25, 0.02 * rng.standard_normal())
+    parts = [trimesh.Trimesh(n * r[:, None], m.faces, process=False)]
+    if strap:
+        s = trimesh.creation.capsule(height=1.6, radius=0.09)
+        s.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2.6, [0, 0, 1]))
+        s.apply_translation([0, 0.1, 1.02])
+        parts.append(s)
+    if blob:
+        b = trimesh.creation.icosphere(3, 0.55)
+        b.apply_translation([0.2, 0.75, 0.75])
+        parts.append(b)
+    return trimesh.util.concatenate(parts)
+
+
+def _r7_scene():
+    """頭（偏右）＋身體：回傳 (網格, 頭的中心, 頭的半徑)。正面朝 +Z、沒有對稱軸，照片的方向不會認錯。"""
+    import trimesh
+    head = _r7_head(1)
+    head.apply_scale(0.55)
+    head.apply_translation([0.35, 1.45, 0.1])
+    body = trimesh.creation.box(extents=[1.3, 2.0, 0.6])
+    for _ in range(4):
+        body = body.subdivide()
+    arm = trimesh.creation.box(extents=[0.9, 0.3, 0.3])
+    arm.apply_translation([-0.9, 0.5, 0.0])
+    return trimesh.util.concatenate([head, body, arm]), np.array([0.35, 1.45, 0.1]), 0.55
+
+
+def _r7_photo(mesh, size=600, az=0, el=10):
+    """模型從 (az, el) 看過去的「去背圖」＋把模型上的點變成照片像素的函式。"""
+    import render
+    ex = {}
+    im = render.render_view(mesh, az, el, size, ss=1, extra=ex)
+    a = np.where(np.isfinite(ex["depth"]), 255, 0).astype(np.uint8)
+    im = im.convert("RGBA")
+    im.putalpha(Image.fromarray(a))
+    return im, lambda p: ex["project"](np.asarray([p], float))[0][:2]
+
+
+def test_facepick_detect():
+    """第七輪 §2.3：分類器檔案在、內容對、授權寫在裡面；物品的圖找不到臉；檔案壞了／不見了 → None、不會出錯；
+    自己點：點在背景 → None、點在主體 → 要求的大小。（沒有「找得到」的測試：儲存庫不放人物照片，那是上顯卡的 GD。）"""
+    import hashlib
+    import re
+    import facepick
+    from PIL import ImageDraw
+    with open(facepick.CASCADE, "rb") as fh:
+        raw = fh.read()
+    assert hashlib.sha256(raw).hexdigest() == facepick.CASCADE_SHA256 and b"The MIT License" in raw[:600]
+    im = Image.new("RGBA", (600, 800), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rectangle([100, 250, 500, 600], fill=(60, 70, 90, 255))
+    d.ellipse([220, 330, 380, 490], fill=(200, 200, 205, 255))
+    d.ellipse([260, 370, 340, 450], fill=(20, 20, 30, 255))
+    d.rectangle([130, 200, 210, 250], fill=(160, 60, 50, 255))
+    assert facepick._cascade() is not None, "分類器要讀得進來"
+    assert facepick.detect(im) is None
+    old = facepick.CASCADE
+    try:
+        bad = os.path.join(TMP, "r7-cascade.xml")
+        with open(bad, "wb") as fh:
+            fh.write(raw.replace(b"stage", b"stagE", 1))
+        for p in (bad, os.path.join(TMP, "r7-no-such.xml")):
+            facepick.CASCADE = p
+            assert facepick._cascade() is None and facepick.detect(im) is None
+    finally:
+        facepick.CASCADE = old
+        facepick._CASCADE.update(path=None, obj=None)
+    # 幾種大小要對得上：只有一種大小找到的不算；中心在背景的不算
+    a = np.asarray(im)[..., 3]
+    hit = [(768, (200., 300., 100., 100.)), (1024, (205., 303., 98., 98.)), (1024, (420., 400., 40., 40.))]
+    assert facepick._agree(hit, a) == (202, 302, 99, 99), facepick._agree(hit, a)
+    assert facepick._agree(hit[1:], a) is None
+    assert facepick._agree([(768, (0., 0., 50., 50.)), (1024, (0., 0., 50., 50.))], a) is None
+    # 自己點
+    assert facepick.box_from_tap(im, 5, 5, 8) is None and facepick.box_from_tap(im, 900, 300, 8) is None
+    x, y, w, h = facepick.box_from_tap(im, 300, 410, 10)
+    assert w == h and abs(w - 40.1) <= 1 and abs(x + w / 2 - 300) <= 1 and abs(y + h / 2 - 410) <= 1, (x, y, w, h)
+    assert abs(facepick.box_pct(im, (0, 0, 40, 40)) - 10) < 0.5
+    # 部署：start.ps1 要把 pod\data 也傳上去（以前只傳 *.py、*.sh）
+    with open(os.path.join(os.path.dirname(POD), "start.ps1"), encoding="utf-8-sig") as fh:
+        st = fh.read()
+    assert "Join-Path $src 'data'" in st and "$appDir/data/" in st and re.search(r"mkdir -p \$appDir/data", st)
+    with open(os.path.join(os.path.dirname(POD), ".gitattributes"), encoding="utf-8") as fh:
+        assert "pod/data/*.xml -text" in fh.read(), "Windows checkout 換行被改掉的話 sha256 就不對了"
+
+
+def test_facepick_locate():
+    """第七輪 §2.3：照片上的框 → 模型上的位置（頭偏一邊、從仰角 10° 看）；框在空的地方 → None。"""
+    import facefix
+    import facepick
+    mesh, centre, rad = _r7_scene()
+    im, to_px = _r7_photo(mesh, 1500)                      # 比 1024 大：會先縮小，位置要換算
+    longest = float(max(mesh.extents))
+    c2 = to_px(centre)
+    from render import _camera
+    r_px = abs(_camera(np.asarray(mesh.vertices), 0, 10, 1500)[0]([centre + [rad, 0, 0]])[0][0] - c2[0])
+    box = (c2[0] - r_px, c2[1] - r_px, 2 * r_px, 2 * r_px)
+    f = facepick.locate(mesh, im, {"az": 0, "el": 10}, box)
+    assert f, "要找得到"
+    got = np.asarray(f["centre"])
+    # 找到的是臉的表面（頭中心正前方、沿著看的方向）；側向的偏差要很小，離頭中心大約一個半徑
+    R = _camera(np.asarray(mesh.vertices), 0, 10, 100)[3]
+    off = (got - centre) @ R.T
+    assert np.hypot(off[0], off[1]) < 0.05 * longest and 0.8 * rad < off[2] < 1.35 * rad, (off, rad)
+    assert abs(f["radius"] - 2 * rad) < 0.3 * 2 * rad, (f["radius"], rad)     # 半徑 = 框的邊長（這裡框 = 整個頭）
+    assert np.allclose(facefix.denormalise_centre(mesh, f["centre_n"]), got)
+    assert abs(f["radius_n"] * longest - f["radius"]) < 1e-9 and f["iou"] > 0.9
+    assert facepick.locate(mesh, im, {"az": 0, "el": 10}, (20, 20, 60, 60)) is None, "空的地方"
+    assert facepick.locate(mesh, Image.new("RGBA", (64, 64), (0, 0, 0, 0)), None, box) is None, "全透明"
+
+
+def test_facepick_frames():
+    """第七輪 §2.3：解碼器的格數、輸出縮了一點的還原、只解頭的方塊。"""
+    import facepick
+    import trimesh
+    assert [facepick.actual_res(o) for o in (1024, 512, 256)] == [1008, 504, 252]
+    assert [facepick.actual_res(o) for o in (192, 320, 448)] == [190, 316, 444]
+    m = trimesh.creation.box(extents=[2.0, 3.0, 1.0])
+    m.apply_translation([5.0, -2.0, 1.0])
+    bc, k = facepick.us_frame(m)
+    us = (np.asarray(m.vertices) - bc) * k
+    assert abs(us.max() - 0.99) < 1e-9 and np.allclose(facepick.to_model(us, m), m.vertices)
+    for bounds, octree in ((1.0, 1024), (1.0, 256), ([-0.99, 0.1, -0.5, 0.01, 1.0, 0.5], 512)):
+        lo = np.full(3, -bounds) if np.isscalar(bounds) else np.asarray(bounds[:3])
+        shrunk = lo + (us - lo) * facepick.actual_res(octree) / (octree + 1.0)      # 上游擷取表面時的縮法
+        assert np.abs(facepick.to_model(facepick.fix_frame(shrunk, bounds, octree), m) - m.vertices).max() < 1e-6
+    for centre, r in (((5.0, -0.6, 1.4), 0.3), ((6.0, -0.5, 1.5), 0.05), ((5.0, -2.0, 1.0), 2.0), ((5.0, -0.5, 1.0), 0.45)):
+        b, o = facepick.head_bounds(m, {"centre": centre, "radius": r})
+        b = np.asarray(b)
+        side = b[3:] - b[:3]
+        assert (b >= -1 - 1e-9).all() and (b <= 1 + 1e-9).all() and np.allclose(side, side[0]), b
+        assert o % 64 == 0 and 192 <= o <= 512, o
+        assert abs(side[0] / 2 - min(0.5, 1.6 * r * k)) < 1e-9
+        if o < 512:
+            assert o >= 1024 * side[0] / 2 - 1e-6, "每一格不能比整件用 1024 解的粗"
+
+
+def test_render_frame():
+    """第七輪：render_view(frame=(中心, 半邊)) 剛好框住那麼大；沒給 frame 就跟以前一模一樣。"""
+    import hashlib
+    import render
+    import trimesh
+    far = trimesh.creation.icosphere(2, 0.2)
+    far.apply_translation([9.0, 0, 0])                    # 畫面的大小不受其他東西影響
+    s = trimesh.creation.icosphere(5, 0.7)
+    s.apply_translation([1.0, 2.0, 3.0])
+    m = trimesh.util.concatenate([s, far])
+    for az, el in ((0, 0), (35, 20)):
+        ex = {}
+        im = render.render_view(m, az, el, 200, ss=1, extra=ex, frame=([1.0, 2.0, 3.0], 0.7))
+        ys, xs = np.nonzero(np.isfinite(ex["depth"]))
+        assert im.size == (200, 200) and xs.min() <= 2 and ys.min() <= 2 and xs.max() >= 197 and ys.max() >= 197
+        assert abs(np.nanmax(np.where(np.isfinite(ex["depth"]), ex["depth"], np.nan)) * ex["unit"] - 0.7) < 0.01
+        assert not np.isfinite(ex["depth"][0, 0]), "角落是空的"
+    a = render.render_view(m, 35, 20, 160)
+    b = render.render_view(m, 35, 20, 160, frame=None)
+    assert hashlib.sha1(a.tobytes()).hexdigest() == hashlib.sha1(b.tobytes()).hexdigest()
+    p0, c, r, _R = render._camera(np.asarray(m.vertices, float), 35, 20, 160)
+    v = np.asarray(m.vertices, float)
+    assert np.allclose(c, (v.min(0) + v.max(0)) / 2) and abs(r - np.linalg.norm(v - c, axis=1).max()) < 1e-12
+
+
+def test_facepick_consensus():
+    """第七輪 §1.5：四個正常的頭＋一個長出一大塊的 → 那個跟大家差最多；距離對稱、自己跟自己 0；並排圖的大小、記號。"""
+    import facepick
+    face = {"centre": [0, 0, 1.0], "radius": 0.8, "az": 0, "el": 10}
+    got = [facepick.tiles(m, face) for m in [_r7_head(i) for i in (1, 2, 3, 4)] + [_r7_head(6, blob=True)]]
+    depths = [d for _im, d in got]
+    assert all(im.size == (384, 384) for im, _d in got) and all(d.shape == (160, 160) for d in depths)
+    assert abs(np.nanmax(depths[0])) < 0.5, "單位是頭的半徑、臉的中心大約 0"
+    c = facepick.consensus(depths)
+    assert int(np.argmax(c)) == 4 and c[4] > 1.5 * max(c[:4]), c
+    assert facepick.dist(depths[0], depths[0]) == 0.0
+    assert facepick.dist(depths[0], depths[4]) == facepick.dist(depths[4], depths[0]) > 0
+    assert facepick.consensus(depths[:1]) == [0.0] and facepick.consensus([]) == []
+    empty = np.full((160, 160), np.nan)
+    assert facepick.dist(empty, empty) == 0.0 and abs(facepick.dist(empty, np.zeros((160, 160))) - 0.35) < 1e-9
+    paths = []
+    for i, (im, _d) in enumerate(got[:3]):
+        paths.append(os.path.join(TMP, "r7-tile%d.jpg" % i))
+        im.save(paths[-1], quality=90)
+    out = os.path.join(TMP, "r7-strip.jpg")
+    facepick.strip(paths[:2] + [None], 1, out, bad=(0,))
+    a = np.asarray(Image.open(out).convert("RGB")).astype(int)
+    assert a.shape == (384, 3 * 384 + 2 * 4, 3), a.shape
+    blue = (a[..., 2] > 180) & (a[..., 0] < 90)
+    red = (a[..., 0] > 180) & (a[..., 1] < 90) & (a[..., 2] < 90)
+    t = 384 + 4
+    assert blue[:, t:t + 384].sum() > 4000 and blue[:, :384].sum() < 50, "藍框在第 2 個"
+    assert red[:, :384].sum() > 800 and red[:, t:].sum() < 50, "紅線在第 1 個"
+    assert np.abs(a[200, 2 * t + 200] - [200, 200, 204]).max() < 6, "沒有圖的那格是灰的"
+
+
 def _stop_jobs():
     app = sys.modules.get("app")
     if app is not None and getattr(app, "JOBS", None) is not None:

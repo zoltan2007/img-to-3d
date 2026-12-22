@@ -183,13 +183,19 @@ function Invoke-Remote([string[]]$argv, [string]$stdinText = '') {
 }
 
 Write-Host "連線 $target 埠 $podPort ..."
-$rc = Invoke-Remote (@('ssh') + $common + @('-p', $podPort, $target, "mkdir -p $appDir"))
+$rc = Invoke-Remote (@('ssh') + $common + @('-p', $podPort, $target, "mkdir -p $appDir/data"))
 if ($rc -ne 0) { throw "SSH 連不上：Pod 開了嗎？IP 和埠號是不是這次的（每次 Start 可能會換）？金鑰有加到 RunPod 嗎？" }
 
-# 只傳程式（*.py、*.sh）；雲端的 prefs.json、作品庫、密碼不會被蓋掉
+# 只傳程式（*.py、*.sh）和資料檔；雲端的 prefs.json、作品庫、密碼不會被蓋掉
 $podFiles = @(Get-ChildItem $src -File | Where-Object { $_.Extension -in '.py', '.sh' } | ForEach-Object { $_.FullName })
 $rc = Invoke-Remote (@('scp') + $common + @('-P', $podPort) + $podFiles + @("${target}:$appDir/"))
 if ($rc -ne 0) { throw "上傳檔案失敗" }
+# 資料檔（pod\data\：找臉用的分類器）放在雲端的 data/ 裡
+$dataFiles = @(Get-ChildItem (Join-Path $src 'data') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+if ($dataFiles.Count -gt 0) {
+    $rc = Invoke-Remote (@('scp') + $common + @('-P', $podPort) + $dataFiles + @("${target}:$appDir/data/"))
+    if ($rc -ne 0) { throw "上傳資料檔失敗" }
+}
 
 function Send-Secret([string]$text, [string]$name, [string]$what) {
     # 從標準輸入送過去，內容不會出現在指令列；雲端只有這個使用者讀得到（chmod 600）

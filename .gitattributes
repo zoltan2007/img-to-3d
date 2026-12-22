@@ -5,3 +5,5 @@
 *.ps1 -text
 *.jpg binary
 *.png binary
+# 分類器檔案會檢查 sha256：照原樣保存
+pod/data/*.xml -text

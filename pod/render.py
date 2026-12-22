@@ -89,11 +89,16 @@ def _raster(sv, faces, size, with_depth=False):
     return fid.reshape(size, size)
 
 
-def _camera(v, az, el, big, margin=0.06):
-    """跟 render_view 一樣的投影：回傳 project(points) → 螢幕座標 (x, y, 深度)。"""
-    lo, hi = v.min(0), v.max(0)
-    c = (lo + hi) / 2
-    r = float(np.linalg.norm(v - c, axis=1).max()) or 1.0
+def _camera(v, az, el, big, margin=0.06, frame=None):
+    """跟 render_view 一樣的投影：回傳 project(points) → 螢幕座標 (x, y, 深度)。
+    frame=(中心, 半邊)：第七輪，畫面剛好是以那一點為中心、半邊那麼大的正方形（跟網格本身的大小無關）。"""
+    if frame is not None:
+        c = np.asarray(frame[0], dtype=np.float64)
+        r = (float(frame[1]) or 1.0) * (1 - 2 * margin)
+    else:
+        lo, hi = v.min(0), v.max(0)
+        c = (lo + hi) / 2
+        r = float(np.linalg.norm(v - c, axis=1).max()) or 1.0
     R = _rot(az, el)
     scale = big * (1 - 2 * margin) / 2
 
@@ -107,10 +112,11 @@ def _camera(v, az, el, big, margin=0.06):
     return project, c, r, R
 
 
-def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, zoom=None):
+def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, zoom=None, frame=None):
     """回傳 RGB 的 PIL 圖。ss = 超取樣倍數（先畫大再縮小，邊緣比較平滑）。
     extra（dict）會填入 project（投影函式）和 depth（超取樣後的深度圖），給畫線、畫點用。
-    zoom=(cx, cy, 倍數)：以畫面上 (cx, cy)（0–1，左上 = 0）為中心放大（第五輪細節圖）；None = 跟以前一樣。"""
+    zoom=(cx, cy, 倍數)：以畫面上 (cx, cy)（0–1，左上 = 0）為中心放大（第五輪細節圖）；None = 跟以前一樣。
+    frame=(中心, 半邊)：第七輪，用固定的相機看模型上的一塊（見 _camera）；extra["unit"] = 深度 1 是模型的多長。"""
     v = np.asarray(mesh.vertices, dtype=np.float64)
     f = np.asarray(mesh.faces, dtype=np.int64)
     big = size * ss
@@ -118,7 +124,7 @@ def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, 
     img[:] = np.array(BG) / 255.0
     if len(f) == 0 or len(v) == 0:
         return Image.fromarray((img * 255).astype(np.uint8)).resize((size, size), Image.LANCZOS)
-    project, c, r, R = _camera(v, az, el, big)
+    project, c, r, R = _camera(v, az, el, big, frame=frame)
     cam = (v - c) @ R.T / r                             # 單位球裡
     sv = project(v)
     if zoom is not None:
@@ -128,7 +134,7 @@ def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, 
         sv[:, 1] = (sv[:, 1] - zy) * zf + big / 2.0
     fid, depth = _raster(sv, f, big, with_depth=True)
     if extra is not None:
-        extra.update(project=project, depth=depth, big=big, ss=ss)
+        extra.update(project=project, depth=depth, big=big, ss=ss, unit=r)
     hit = fid >= 0
     if hit.any():
         tri = cam[f]
