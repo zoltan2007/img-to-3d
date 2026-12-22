@@ -165,21 +165,23 @@ FACEFIX_ABOUT = ("二次精修有時會把「畫」在臉上的眼睛、嘴巴�
                  "把凹下去的地方填平；鼻子、嘴唇這些凸出來的不會動。不用顯卡，通常不到一分鐘。原本那件會留著。"
                  "（它只是把一塊表面整平，不會幫你雕出眼睛，也不是模型學會了什麼。）")
 # 第七輪：臉多試幾次（spec-round7 §2.4）。標「實驗」的都還沒在真的顯卡上驗證，過了才打開
-FACE_TRIES = (2, 3, 4)          # 可以選幾次
+FACE_TRIES = (1, 2, 3, 4)       # 可以選幾次（1 = 不挑，壞掉才重算）
+FACE_EXTRA = 2                  # 全部都壞掉 → 最多再自動多算幾個
 FACE_TRIES_DEFAULT = 3
 FACE_FALLBACKS = 1              # 預設那個做完才發現跑掉 → 最多再換幾個候選做完整的（只解碼，不重算）
 FACE_KEEP_DAYS = 14             # 沒做成完整一件的候選留幾天
 FACE_DIR = "_face"              # outputs/_face/<run>/
 FACE_DETECT_ON = False          # 自動在照片上找臉：實驗 GD
-FACE_PREVIEW_GUARD = False      # 用「先解出來的粗的整體」量有沒有跑掉、先排除：實驗 G1
+FACE_HEAD_GUARD = True          # 先只量頭：壞掉的（憑空長東西、少一塊）不拿來做成完整的（docs/gpu-results-round7.md）
+FACE_HEAD_LIMIT = 0.01          # 頭有超過這個比例的表面離原本很遠 → 壞掉
 FACE_AUTO_PICK = False          # 預設用「跟其他幾個最像的」那個臉：實驗 G2
 FACE_STEPS = None               # 臉多試幾次時的步數（None = 跟平常一樣 30）：實驗 G4
 FACE_GUIDANCE = None            # 同上（None = 上游的 5.0）：實驗 G4
 HEAD_FINE_ON = False            # 頭的部分用比較細的體素：實驗 G5
 PREVIEW_OCTREE = 256            # 粗的整體（量跑掉用）
-FACE_PCT = (4, 20, 8)           # 框的大小滑桿（%，最小、最大、預設）
+FACE_PCT = (4, 30, 8)           # 框的大小滑桿（%，最小、最大、預設）
 FACE_CANDS = "face-cands.jpg"   # 候選並排（放在做出來的那一件裡）
-FACE_STRIP_MD = "**臉的候選**（左到右 1、2、3；藍框是這一件，紅線是量到跑掉的；兩指放大看得比較清楚）"
+FACE_STRIP_MD = "**臉的候選**（左到右 1、2、3；藍框是這一件，紅線是壞掉的；兩指放大看得比較清楚）"
 FACE_NO_BOX = "先在照片上點一下臉的中間"
 FACE_MISS = "沒有點到主體，再點一次。"
 FACE_NOT_FOUND = "找不到臉在模型上的位置，這次照一般的二次精修做（一次）。"
@@ -2231,7 +2233,7 @@ def _ultra_note(t0, nid, title="二次精修（超細）"):
     note_done(t0, title, [nid], photos=photos, line=line)
     strip = face_strip_path(meta) if meta else None
     if strip and NOTE.enabled and time.time() - t0 >= _min_secs() and P()["telegram"].get("photo", True):
-        NOTE.send("臉的候選（左到右 1、2、3；藍框是這一件，紅線是量到跑掉的）", photo=strip)
+        NOTE.send("臉的候選（左到右 1、2、3；藍框是這一件，紅線是壞掉的）", photo=strip)
 
 
 # ───────────────────────── 第七輪：臉多試幾次 ─────────────────────────
@@ -2379,11 +2381,16 @@ def face_plan_md(meta, n=FACE_TRIES_DEFAULT):
         first, end = "先用跟其他幾個最像的那一個（最不會是壞掉的）做成完整的一件", ""
     else:
         first, end = "先用第 1 個沒壞的做成完整的一件", "還沒辦法自動判斷哪張臉最好看，所以由你挑。"
-    return ("**臉多試幾次**：臉在照片裡很小，精修模型每次「想」出來的鼻子、嘴巴、瀏海都不一樣，偶爾還會壞掉。"
+    est = "（時間是估的）" if t["runs"] < 2 else ""
+    if n == 1:
+        return ("**只算 1 次**：算完先只把頭解出來量，壞掉（憑空長出東西、少一塊）就自動換種子重算，最多再 %d 次；"
+                "沒壞就直接做成完整的一件。約 %d 分鐘%s，每重算一次多約 %d 分鐘。%s想要幾張臉來挑就選 3 次。"
+                % (FACE_EXTRA, _min(secs), _cost_md(secs), _min(t["sample"] + t["prev"]), est))
+    return ("**臉多試幾次**：臉在照片裡很小，精修模型每次「想」出來的鼻子、嘴巴、瀏海都不一樣，大約三次有一次會壞掉。"
             "這裡同一個形狀算 %d 次，先只把頭解出來並排給你看；%s，另外幾個留 %d 天，"
             "不滿意按「改用這個臉」就好（約 %d 分鐘，不用重算）。約 %d 分鐘%s；只做一次約 %d 分鐘。%s%s"
             % (n, first, FACE_KEEP_DAYS, _min(pick_secs(t)), _min(secs), _cost_md(secs), _min(ultra_typical()[0]),
-               "（時間是估的）" if t["runs"] < 2 else "", end))
+               est, end))
 
 
 def _face_limit():
@@ -2396,17 +2403,36 @@ def _face_drift(c):
     return None if not dr else max(float(dr.get("new") or 0), float(dr.get("lost") or 0))
 
 
+def _head_bad(c):
+    """頭的部分壞掉多少（0–1）；沒量到 → None。"""
+    h = c.get("head")
+    return None if not h else max(float(h.get("new") or 0), float(h.get("lost") or 0))
+
+
 def _face_ok(c):
-    dr = _face_drift(c)
-    return bool(c.get("lat")) and (dr is None or dr <= _face_limit())
+    """這個候選能不能用：頭沒有壞、整件沒有跑掉。粗的整體只看「長出來的」——太細的東西粗格子解不出來，
+    「不見了」會誤判（實機：好的候選量到 0.64 %，做成完整的是 0）。"""
+    if not c.get("lat"):
+        return False
+    if c.get("drift_full"):
+        if _face_drift(c) > _face_limit():
+            return False
+    elif float((c.get("drift") or {}).get("new") or 0) > _face_limit():
+        return False
+    bad = _head_bad(c)
+    return bad is None or bad <= FACE_HEAD_LIMIT
+
+
+def _face_measured(c):
+    return bool(c.get("head") or c.get("drift") or c.get("drift_full"))
 
 
 def pick_order(cands):
     """拿哪幾個做成完整的：第一個 = 預設用的，後面的 = 前一個做完才發現跑掉時的替補。回傳 (編號的清單, "default"｜"auto")。"""
     order = [i for i, c in enumerate(cands) if c.get("lat")]
-    if FACE_PREVIEW_GUARD and order:
+    if FACE_HEAD_GUARD and order:
         good = [i for i in order if _face_ok(cands[i])]
-        order = good or [min(order, key=lambda i: _face_drift(cands[i]) or 0.0)]
+        order = good or [min(order, key=lambda i: (_head_bad(cands[i]) or 0.0, _face_drift(cands[i]) or 0.0))]
     if FACE_AUTO_PICK and sum(cands[i].get("consensus") is not None for i in order) >= 3:
         order.sort(key=lambda i: (cands[i].get("consensus") is None, cands[i].get("consensus") or 0.0))
         return order, "auto"
@@ -2442,6 +2468,7 @@ def _face_preview(run, c, mesh, settings, prog, show):
         bounds, octree = facepick.head_bounds(mesh, face)
         head = dec(octree, bounds=bounds)
         if head is not None:
+            c["head"] = facepick.head_drift(head, mesh, face)
             im, depth = facepick.tiles(head, face)
             im.save(os.path.join(rd, base + ".jpg"), "JPEG", quality=90)
             c["tile"] = base + ".jpg"
@@ -2458,17 +2485,27 @@ def _face_preview(run, c, mesh, settings, prog, show):
 
 
 def _face_sample(run, mesh, job, prog):
-    """取樣 N 次（每次一個種子），每次都先解出頭和粗的整體。寫進 run.json。一個都沒做出來 → 丟第一個錯誤。"""
+    """取樣 N 次（每次一個種子），每次都先解出頭和粗的整體。寫進 run.json。一個都沒做出來 → 丟第一個錯誤。
+    算出來的全部都壞掉 → 自動多算（最多 FACE_EXTRA 個），有一個好的就停。"""
     rd, n = face_run_dir(run["id"]), len(run["seeds"])
     settings, first_err, depths = job["settings"], None, []
     over = {} if FACE_STEPS is None else {"steps": int(FACE_STEPS)}
     more = {} if FACE_GUIDANCE is None else {"guidance": float(FACE_GUIDANCE)}
     if HEAD_FINE_ON:
         more.update(head=facepick.head_sphere(mesh, run["face"]), head_fine=True)
-    for k, seed in enumerate(run["seeds"]):
-        lo, span = 0.05 + 0.70 * k / n, 0.70 / n
-        text = "第 %d／%d 個臉" % (k + 1, n)
-        c = {"seed": seed, "lat": None, "tile": None, "drift": None, "consensus": None, "secs_sample": None,
+    k = -1
+    while True:
+        k += 1
+        if k >= n:
+            got = [c for c in run["cands"] if c.get("lat")]
+            if not FACE_HEAD_GUARD or k >= n + FACE_EXTRA or not got or any(_face_ok(c) for c in got):
+                break
+            run["seeds"].append((run["seeds"][-1] + 1) % 2**31)
+            log("臉多試幾次：%d 個都壞掉 → 再多算一個（種子 %d）" % (k, run["seeds"][-1]))
+        seed = run["seeds"][k]
+        lo, span = (0.05 + 0.70 * k / n, 0.70 / n) if k < n else (0.75, 0.0)
+        text = "第 %d／%d 個臉" % (k + 1, n) if k < n else "前面的都壞掉，再多算一個（第 %d 個）" % (k + 1)
+        c = {"seed": seed, "lat": None, "tile": None, "drift": None, "head": None, "consensus": None, "secs_sample": None,
              "secs_prev": None, "voxels": None, "voxels_sha": None, "vram_peak_gb": None, "error": None}
         run["cands"].append(c)
         depths.append(None)
@@ -2511,7 +2548,7 @@ def _face_sample(run, mesh, job, prog):
 def _face_strip(run, index, out):
     cs = run["cands"]
     return facepick.strip([_face_file(run, c.get("tile")) for c in cs], index, out,
-                          bad=[i for i, c in enumerate(cs) if _face_drift(c) is not None and not _face_ok(c)])
+                          bad=[i for i, c in enumerate(cs) if _face_measured(c) and not _face_ok(c)])
 
 
 def _face_make(run, index, by, longest_mm, prog, t0, kept="原本那件"):
@@ -2548,7 +2585,7 @@ def _face_make(run, index, by, longest_mm, prog, t0, kept="原本那件"):
         u = nmeta["ultra"]
         c["drift_full"] = u.get("drift")
         u["face"] = {"run": run["id"], "n": len(run["cands"]), "picked": c["seed"], "index": index, "by": by,
-                     "cands": [{"seed": q["seed"], "drift": q.get("drift_full") or q.get("drift"),
+                     "cands": [{"seed": q["seed"], "drift": q.get("drift_full") or q.get("drift"), "head": q.get("head"),
                                 "consensus": q.get("consensus"), "ok": _face_ok(q), "error": q.get("error")}
                                for q in run["cands"]]}
         u["secs_decode"] = round(mark["decode"], 1)
@@ -2621,9 +2658,16 @@ def refine_faces(gid, longest_mm=None, progress=None, tries=None, box=None, seed
         if new[4] == "better" or not _drifted(_detail(new[3])[1]):
             break
         log("臉多試幾次：第 %d 個做成完整的之後量到跑掉" % (i + 1))
-    info = out[2] + "\n\n臉試了 %d 次，這一件用的是第 %d 個。下面是 %d 個臉並排；想換就選一個按「改用這個臉」。" % (
-        n, first + 1, n)
-    lost = [str(i + 1) for i in range(n) if i >= len(run["cands"]) or not run["cands"][i].get("lat")]
+    total = max(n, len(run["cands"]))
+    info = out[2] + "\n\n臉試了 %d 次，這一件用的是第 %d 個。" % (total, first + 1)
+    if total > 1:
+        info += "下面是 %d 個臉並排；想換就選一個按「改用這個臉」。" % total
+    broken = [str(i + 1) for i, c in enumerate(run["cands"]) if c.get("lat") and _face_measured(c) and not _face_ok(c)]
+    if broken:
+        info += "第 %s 個壞掉了（憑空長出東西或少一塊），畫了紅線。" % "、".join(broken)
+    if len(broken) == len(run["cands"]):
+        info += "**全部都壞掉**，這件是裡面最不嚴重的；可以再按一次「換個種子再精修」。"
+    lost = [str(i + 1) for i in range(total) if i >= len(run["cands"]) or not run["cands"][i].get("lat")]
     if lost:
         info += "（第 %s 個沒算出來。）" % "、".join(lost)
     return out[:2] + (info,) + out[3:]
@@ -2682,8 +2726,8 @@ def face_choices(meta):
         if not (made and _detail(made)[1]) and not _face_file(run, c.get("lat")):
             continue
         bits = ["種子 %d" % c["seed"]]
-        if _face_drift(c) is not None and not _face_ok(c):
-            bits.append("量到跑掉")
+        if _face_measured(c) and not _face_ok(c):
+            bits.append("壞掉")
         if made and _detail(made)[1]:
             bits.append("已經做過")
         out.append(("第 %d 個（%s）" % (i + 1, "，".join(bits)), i))
@@ -2698,6 +2742,8 @@ def face_strip_path(holder):
 
 
 def pick_plan_md(choices, run):
+    if not choices and run and len(run["cands"]) == 1:
+        return ""                                         # 只算了一個，本來就沒有別的可以換
     if not choices:
         return "候選已經清掉了（只留 %d 天）。" % FACE_KEEP_DAYS
     secs = pick_secs()
@@ -5430,7 +5476,7 @@ def round7_block(pre):
         lo, hi, dflt = FACE_PCT
         w["face_pct"] = gr.Slider(lo, hi, value=dflt, step=1, label="框的大小（%，照片裡主體的長邊）",
                                   elem_id=pre + "face-pct")
-        w["face_n"] = gr.Radio([("%d 次" % k, k) for k in FACE_TRIES], value=FACE_TRIES_DEFAULT, label="試幾次",
+        w["face_n"] = gr.Radio([("1 次（壞掉才重算）" if k == 1 else "%d 次" % k, k) for k in FACE_TRIES], value=FACE_TRIES_DEFAULT, label="試幾次",
                                elem_id=pre + "face-n")
         w["face_md"] = gr.Markdown(elem_classes="plan", elem_id=pre + "face-md")
     w["face_box"] = gr.State(None)

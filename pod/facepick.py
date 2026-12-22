@@ -8,6 +8,7 @@
   fix_frame / to_model            解碼器的輸出 → 原本那個網格的座標
   tiles(mesh, face)               頭的正面圖＋深度圖（每個候選同一個相機，所以可以直接比）
   consensus(depths)               每個候選跟其他候選差多少（中位數）；只記錄，預設不拿來選（spec-round7 §1.5）
+  head_drift(head, mesh, face)    頭跟原本的形狀比，憑空長出來／不見的表面有多少（壞掉的臉靠這個擋）
   strip(paths, chosen, out, bad)  候選並排：左上角編號、藍框 = 用的那個、紅線 = 量到跑掉的
 
 它不會判斷哪張臉好看：沒有一個數字能跟眼睛一致（spec-round7 §1.5），所以是把候選並排，由使用者挑。
@@ -39,6 +40,8 @@ VIEW_MARGIN = 0.04                   # score.silhouette 的相機留邊
 LOCATE_IOU = 0.5                     # 輪廓對不上到這種程度就不要猜
 LOCATE_PX = (1.0, 2.0, 4.0, 8.0)     # 找頂點的範圍（score 的畫面，像素）
 GAP = 4                              # 並排圖的間隔
+DRIFT_BALL = 1.4                     # 頭有沒有壞掉：量臉的中心多大的範圍（× 臉的半徑）
+DRIFT_FAR = 0.25                     # 離原本的表面超過這麼遠算「跑掉」（× 臉的半徑）
 BLUE, RED = (30, 110, 235), (225, 40, 40)
 
 _CASCADE = {"path": None, "obj": None}
@@ -242,6 +245,33 @@ def decoded(path, bounds, octree, mesh):
     if m is None or not len(m.faces):
         return None
     return trimesh.Trimesh(to_model(fix_frame(m.vertices, bounds, octree), mesh), np.asarray(m.faces), process=False)
+
+
+def head_drift(head, mesh, face, n=120000):
+    """只解出來的頭（decoded 的結果）跟精修前的形狀比：{"new": 憑空長出來的, "lost": 不見的, "max": 最遠}。
+    new、lost 是比例，max 的單位是臉的半徑。整件一起量（score.drift）的話，眼睛前面多一條帶子只佔 0.3 %，跟沒事分不開；
+    只量頭：正常的 0 %、帶子 6.8 %、頭上長一大塊 23.5 %（docs/gpu-results-round7.md）。"""
+    import trimesh
+    from scipy.spatial import cKDTree
+    r, c = float(face["radius"]), np.asarray(face["centre"], dtype=np.float64)
+    bc, k = us_frame(mesh)
+    b = np.asarray(head_bounds(mesh, face)[0]) / k
+    lo, hi = b[:3] + bc, b[3:] + bc                       # 解出來的方塊；外面本來就沒有東西，不能算「不見」
+    f = np.asarray(mesh.triangles)
+    near = ((f.max(1) >= lo - r) & (f.min(1) <= hi + r)).all(1)      # 原本的形狀只取頭附近的面，點才夠密
+    if not near.any():
+        return None
+    src = trimesh.Trimesh(np.asarray(mesh.vertices), np.asarray(mesh.faces)[near], process=False)
+    a = np.asarray(trimesh.sample.sample_surface(head, n, seed=1)[0])
+    s = np.asarray(trimesh.sample.sample_surface(src, n, seed=0)[0])
+    ball = DRIFT_BALL * r
+    qa = a[np.linalg.norm(a - c, axis=1) < ball]
+    m = DRIFT_FAR * r
+    qs = s[(np.linalg.norm(s - c, axis=1) < ball) & ((s >= lo + m) & (s <= hi - m)).all(1)]
+    da = cKDTree(s).query(qa)[0] / r if len(qa) else np.zeros(1)
+    ds = cKDTree(a).query(qs)[0] / r if len(qs) else np.zeros(1)
+    return {"new": round(float((da > DRIFT_FAR).mean()), 4), "lost": round(float((ds > DRIFT_FAR).mean()), 4),
+            "max": round(float(max(da.max(), ds.max())), 3)}
 
 
 # ───────────────────────── 候選的圖 ─────────────────────────

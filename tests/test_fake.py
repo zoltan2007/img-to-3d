@@ -5409,11 +5409,12 @@ def test_refine_faces_basic():
 
 
 def test_refine_faces_guard_and_fallback():
-    """第七輪：做成完整的才發現跑掉 → 自動換下一個候選（只解碼）；FACE_PREVIEW_GUARD 開著 → 一開始就不用那一個；
+    """第七輪：做成完整的才發現跑掉 → 自動換下一個候選（只解碼）；FACE_HEAD_GUARD（出貨是開的）→ 一開始就不用那一個；
     全部都跑掉 → 只做一件、原本那件留在畫面上，但是還是可以換別的臉。"""
     app, gid, box, calls = _r7_app("r7guard")
-    old = app.FACE_PREVIEW_GUARD
+    old = app.FACE_HEAD_GUARD
     try:
+        app.FACE_HEAD_GUARD = False
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44")
         n0 = len(store.list_entries(app.OUT_DIR))
         _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=2, box=box)
@@ -5429,23 +5430,96 @@ def test_refine_faces_guard_and_fallback():
         red = (a[..., 0] > 180) & (a[..., 1] < 90) & (a[..., 2] < 90)
         assert red[:, :384].sum() > 800 and red[:, 388:].sum() < 50, "跑掉的那個畫紅線"
         # 先量粗的整體就排除
-        app.FACE_PREVIEW_GUARD = True
+        app.FACE_HEAD_GUARD = True
         calls.clear()
         _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=2, box=box)
         fc = _meta(app, nid)["ultra"]["face"]
         assert verdict == "better" and fc["index"] == 1 and fc["by"] == "default" and not fc["cands"][0]["ok"], fc
         assert len(store.list_entries(app.OUT_DIR)) == n0 + 3 and _kinds(calls)["full"] == 1
-        # 全部都跑掉
-        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45")
+        # 全部都跑掉（多算兩個也一樣）→ 停下來，不會一直算
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45,46,47,48")
         n1 = len(store.list_entries(app.OUT_DIR))
         out = app.uface_current(gid, 80, 2, box)
         assert out[3] == gid and "原本那件" in out[2] and len(store.list_entries(app.OUT_DIR)) == n1 + 1
         src = _meta(app, gid)
         assert src["ultra_last"]["verdict"] == "worse"
         ex = app.entry_extras(gid)
-        assert ex[22]["visible"] and ex[23]["visible"] and len(ex[23]["choices"]) == 2, "畫面留在原本那件，還是可以換臉"
+        assert ex[22]["visible"] and ex[23]["visible"] and len(ex[23]["choices"]) == 4, "畫面留在原本那件，還是可以換臉"
     finally:
-        app.FACE_PREVIEW_GUARD = old
+        app.FACE_HEAD_GUARD = old
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+
+
+def test_face_head_drift():
+    """只量頭：眼睛前面多一條帶子，整件一起量幾乎看不出來，只量頭很清楚；正常的細節變化、方塊外面的東西不算。"""
+    import facepick
+    import score
+    import trimesh
+    body = trimesh.creation.capsule(height=3.0, radius=0.7, count=[48, 48])
+    body.apply_translation([0, -2.2, 0])
+    head = trimesh.creation.icosphere(5, 0.3)
+    src = trimesh.util.concatenate([body, head])
+    face = {"centre": [0.0, 0.0, 0.3], "radius": 0.3}
+    fine = head.copy()
+    fine.vertices += 0.012 * np.sin(30 * fine.vertices[:, [1, 2, 0]])
+    good = facepick.head_drift(fine, src, face)
+    assert good["new"] == 0 and good["lost"] == 0, good
+    strap = trimesh.creation.box([0.5, 0.06, 0.03])
+    strap.apply_translation([0, 0.05, 0.48])
+    bad = facepick.head_drift(trimesh.util.concatenate([fine, strap]), src, face)
+    assert bad["new"] > 0.02 and bad["max"] > 0.4, bad
+    whole = score.drift(src, trimesh.util.concatenate([body, fine, strap]))
+    assert whole["new"] < bad["new"] / 5, (whole, bad)
+    v, f = np.asarray(fine.vertices), np.asarray(fine.faces)
+    hole = trimesh.Trimesh(v, f[~((v[f].mean(1)[:, 2] > 0.1) & (v[f].mean(1)[:, 0] > -0.05))], process=False)
+    assert facepick.head_drift(hole, src, face)["lost"] > 0.02, "臉少一塊也要抓到"
+
+
+def test_refine_faces_single_and_extra():
+    """選 1 次：好的 → 只取樣一次、沒有「換臉」；壞掉 → 自動換種子重算到有一個好的為止（最多多 FACE_EXTRA 個）。"""
+    import facepick
+    app, gid, box, calls = _r7_app("r7one")
+    try:
+        seen = []
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=1, box=box)
+        m = _meta(app, nid)
+        assert verdict == "better" and _kinds(calls) == {"run": 0, "sample": 1, "full": 1, "small": 2}, _kinds(calls)
+        assert m["ultra"]["face"]["n"] == 1 and "改用這個臉" not in info and "壞掉" not in info, info
+        assert app.face_choices(m)[0] == [] and app.pick_plan_md(*app.face_choices(m)[:2]) == ""
+        calls.clear()
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45")
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, lambda f, desc="": seen.append((f, desc)), tries=1, box=box)
+        fc = _meta(app, nid)["ultra"]["face"]
+        assert verdict == "better" and fc["n"] == 3 and fc["picked"] == 46 and fc["index"] == 2, fc
+        assert _kinds(calls)["sample"] == 3 and _kinds(calls)["full"] == 1, "壞掉的不用做成完整的"
+        assert [c["ok"] for c in fc["cands"]] == [False, False, True], fc["cands"]
+        assert "第 1、2 個壞掉了" in info and any("再多算一個（第 3 個）" in t for _p, t in seen), info
+        fs = [f for f, _t in seen]
+        assert all(0 <= f <= 1 for f in fs) and max(b - a for a, b in zip(fs[1:], fs)) < 0.06, "進度不要往回跳"
+        calls.clear()
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45,46,47")
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=1, box=box)
+        assert _kinds(calls)["sample"] == 1 + app.FACE_EXTRA and verdict == "worse" and "全部都壞掉" in info
+        assert "壞掉才重算" not in app.face_plan_md(_meta(app, gid), 3) and "只算 1 次" in app.face_plan_md(_meta(app, gid), 1)
+        # 整件量不出來、只有頭量得到的（眼睛前面的帶子）→ 一樣不用它
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+        real, n = facepick.head_drift, []
+
+        def strap(*a, **k):
+            n.append(1)
+            return {"new": 0.067, "lost": 0.0, "max": 1.28} if len(n) == 1 else real(*a, **k)
+        facepick.head_drift = strap
+        try:
+            _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=1, box=box)
+        finally:
+            facepick.head_drift = real
+        fc = _meta(app, nid)["ultra"]["face"]
+        assert verdict == "better" and [c["ok"] for c in fc["cands"]] == [False, True] and fc["index"] == 1, fc
+        assert fc["cands"][0]["drift"]["new"] <= app._face_limit() and "第 1 個壞掉了" in info
+        # 好的候選在粗的整體上「不見了」0.64 %（細的東西粗格子解不出來）不能算壞
+        ok = {"lat": "x", "drift": {"new": 0.0, "lost": 0.0064, "max": 0.04}, "head": {"new": 0.0, "lost": 0.0, "max": 0.1}}
+        assert app._face_ok(ok) and not app._face_ok(dict(ok, head={"new": 0.067, "lost": 0.0, "max": 1.2}))
+    finally:
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
 
 
@@ -5453,7 +5527,7 @@ def test_refine_faces_auto_pick_flag():
     """第七輪：自動挑（FACE_AUTO_PICK）出貨是關的 → 用第一個；打開 → 用跟大家最像的那個。所有實驗的開關出貨都是關的。"""
     import facepick
     app, gid, box, calls = _r7_app("r7auto")
-    assert (app.FACE_DETECT_ON, app.FACE_PREVIEW_GUARD, app.FACE_AUTO_PICK, app.HEAD_FINE_ON) == (False,) * 4
+    assert (app.FACE_DETECT_ON, app.FACE_AUTO_PICK, app.HEAD_FINE_ON) == (False,) * 3 and app.FACE_HEAD_GUARD
     assert app.FACE_STEPS is None and app.FACE_GUIDANCE is None
     cs = [{"lat": "x", "drift": None, "consensus": v} for v in (0.3, 0.1, 0.2)]
     assert app.pick_default(cs) == 0 and app.pick_default([dict(cs[0], lat=None), cs[1]]) == 1
