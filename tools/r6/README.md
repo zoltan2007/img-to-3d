@@ -93,12 +93,15 @@ $PYA -c "from PIL import Image; im=Image.open('$FIG_CUT'); print(im.size, im.get
 ## U — three UltraShape runs through our own worker (one process, model loaded once)
 
 ```bash
-cd $APP && printf '%s\n' \
+export WEIGHTS_DIR=/workspace/weights ULTRASHAPE_DIR=/workspace/UltraShape-1.0      # the page sets these for its worker
+cd $APP && printf '%s\n' '{"id":9,"cmd":"load"}' \
  '{"id":1,"cmd":"run","image":"'$R6'/fig-cut-flat.png","mesh":"'$FIG_COARSE'","out":"'$R6'/fig-us-flat.ply","seed":'$SEED'}' \
  '{"id":2,"cmd":"run","image":"'$R6'/head.png","mesh":"'$R6'/head.glb","out":"'$R6'/head-us.ply","seed":'$SEED'}' \
  '{"id":3,"cmd":"run","image":"'$OBJ_CUT'","mesh":"'$OBJ_COARSE'","out":"'$R6'/obj-us.ply","seed":42}' \
  '{"id":4,"cmd":"shutdown"}' | $PYB worker_refine.py 2> $R6/us.log | tee $R6/us.jsonl
 ```
+
+`load` must come first: without it every `run` fails with "No module named 'ultrashape'" (the worker sets its import path there).
 
 `head.png` must keep some fully transparent pixels (make the box a little wider than the head): the worker rejects an
 image whose alpha is opaque everywhere. Each result line carries `secs` and `vram_peak_gb`; `us.log` has the

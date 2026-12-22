@@ -1611,6 +1611,36 @@ def app_refine_min():
     return app.REFINE_MIN_GB
 
 
+def test_refine_drift_guard():
+    """二次精修跑掉（憑空長東西、少一塊）要擋下來；只看輪廓抓不到。位置、大小差一點點不算。"""
+    import autoopt
+    import score
+    import trimesh
+    body = trimesh.creation.capsule(height=1.6, radius=0.35, count=[48, 48])
+    good = body.copy()
+    good.vertices += 0.006 * np.sin(40 * good.vertices[:, [1, 2, 0]])       # 補了細節
+    good.apply_scale(0.985)
+    good.apply_translation([0.02, -0.01, 0.015])                             # 精修的輸出會差一點點
+    d = score.drift(body, good)
+    assert d["new"] == 0 and d["lost"] == 0, d
+    blob = trimesh.creation.icosphere(3, 0.18)
+    blob.apply_translation([0, 0.45, 0.9])
+    grown = trimesh.util.concatenate([good, blob])
+    g = score.drift(body, grown)
+    assert g["new"] > 0.01 and g["lost"] < 0.003, g
+    cut = score.drift(grown, good)
+    assert cut["lost"] > 0.01, cut
+    meta = lambda dr=None: {"score": {"v": 1, "total": 90, "sil": 90.0, "facts": {"shells": 1}},
+                            "result": {"print": {"shells": 1}}, "ultra": {"drift": dr} if dr else {}}
+    cfg = dict(score.DEFAULTS)
+    assert autoopt.ultra_guard(meta(), meta(d), cfg)[0] == "better"
+    assert autoopt.ultra_guard(meta(), meta(), cfg)[0] == "better", "沒量到就只看其他三項"
+    v, why = autoopt.ultra_guard(meta(), meta(g), cfg)
+    assert v == "worse" and "憑空" in why, why
+    v, why = autoopt.ultra_guard(meta(), meta(cut), cfg)
+    assert v == "worse" and "不見了" in why, why
+
+
 def test_meshfix_keeps_separate_parts():
     """實機（2026-12-22）：MeshFix 只留最大的一塊，沒連在一起的燈不見了。要一塊一塊修，完好的不動。"""
     import printprep as pp

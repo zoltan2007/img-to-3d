@@ -775,6 +775,7 @@ def ultra_guard(prev_meta, new_meta, cfg, prev_name="原本那個"):
       1. 輪廓（sil，跟照片比）不能比原本的低超過 cfg["guard_drop"] 分；量不到分數 → 不採用
       2. 列印前修補不能用到最後手段（重建外殼，會把細節磨掉）
       3. 殼（分開的塊）不能比原本多超過 1 塊
+      4. 表面不能跑掉：憑空長出來的、或不見的，都不能超過 cfg["guard_drift"]（score.drift；沒量到就不看）
     回傳 (verdict, 一句話)：better = 當成結果；worse = 只留在作品庫當候選。"""
     s_prev, t_prev, sh_prev, _v = guard_parts(prev_meta or {})
     s_new, t_new, sh_new, voxel = guard_parts(new_meta or {})
@@ -785,6 +786,14 @@ def ultra_guard(prev_meta, new_meta, cfg, prev_name="原本那個"):
     if s_prev is not None and drop > drop_lim:
         return "worse", ("超細這一級的輪廓跟照片差比較多（−%.1f 分，容許 %.1f）→ 留%s（超細那件在作品庫當候選）"
                          % (drop, drop_lim, prev_name))
+    dr = (new_meta or {}).get("ultra", {}).get("drift") or {}
+    lim = float((cfg or scoring.DEFAULTS).get("guard_drift", scoring.DEFAULTS["guard_drift"]))
+    if float(dr.get("new") or 0) > lim:
+        return "worse", ("超細這一件有 %.1f %% 的表面離原本的形狀很遠（憑空長出東西，容許 %.1f %%）→ 留%s（超細那件在作品庫當候選；"
+                         "可以換個種子再精修）" % (100 * float(dr["new"]), 100 * lim, prev_name))
+    if float(dr.get("lost") or 0) > lim:
+        return "worse", ("原本的形狀有 %.1f %% 在超細這一件不見了（容許 %.1f %%）→ 留%s（超細那件在作品庫當候選；"
+                         "可以換個種子再精修）" % (100 * float(dr["lost"]), 100 * lim, prev_name))
     if voxel:
         return "worse", "超細這一件破得太厲害，列印前要整個重建外殼（細節會被磨掉）→ 留%s" % prev_name
     if (sh_new or 1) > (sh_prev or 1) + 1:

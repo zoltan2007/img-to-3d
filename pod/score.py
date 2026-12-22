@@ -39,7 +39,9 @@ EDGE_SIZE = 384
 # 權重／門檻：prefs.json 的 "score" 可以改。w_detail（邊緣吻合）0：實驗 E2 證明它跟眼睛一致才打開；
 # tie（差多少分以內算「差不多」）1.5：E2 量到評分本身的雜訊後再調（雜訊的 2 倍）
 DEFAULTS = {"w_sil": 0.85, "w_thin": 0.15, "w_detail": 0.0, "tie": 1.5, "min_gain": 1.5,
-            "guard_drop": 3.0, "same_mm": 0.10, "view": {}}
+            "guard_drop": 3.0, "same_mm": 0.10, "guard_drift": 0.003, "view": {}}
+# guard_drift：二次精修有多少比例的表面可以離原本很遠（drift）。實機（2026-12-22，修補後）：正常的 0.00 %、
+# 臉上多一條帶子的 0.46 %、頭上長出一大塊的 2.83 % → 0.3 %
 # same_mm：兩級之間 95 % 的表面相差不到這麼多 mm 就算「一樣」。實機（2026-11-30）512 對 768 是 0.05–0.06 mm，
 # 近看完全一樣，也比一般列印的層厚（0.1–0.2 mm）小 → 0.10
 EXPLAIN = "（分數只比輪廓，看不出臉細不細、背面對不對）"
@@ -482,6 +484,34 @@ def _to_surface(points, mesh, k=8):
         dist = np.linalg.norm(cp - points[r], axis=1)
         np.minimum.at(best, r, dist)
     return best
+
+
+DRIFT_FAR = 0.03       # 離對方的表面超過最長邊的 3 % 算「跑掉」
+
+
+def drift(a, b, n=40000, seed=0):
+    """二次精修有沒有跑掉：b（精修後）跟 a（原本）的表面離多遠。只看輪廓抓不到（2026-12-22 實機：頭上長出一大塊、
+    大腿斷開，輪廓分數反而變高）。精修的輸出位置、大小會差一點點，所以先對齊（截尾 ICP，只有平移和等比縮放）。
+    回傳 {"new": 精修後離原本很遠的表面比例（憑空長出來的）, "lost": 原本有、精修後不見的比例, "max": 最遠（佔最長邊）}。"""
+    import trimesh
+    from scipy.spatial import cKDTree
+    size = float(max(a.extents)) or 1.0
+    pa = np.asarray(trimesh.sample.sample_surface(a, n, seed=seed)[0])
+    pb = np.asarray(trimesh.sample.sample_surface(b, n, seed=seed + 1)[0])
+    pb = pb - pb.mean(axis=0) + pa.mean(axis=0)
+    ta = cKDTree(pa)
+    for _ in range(15):
+        d, i = ta.query(pb)
+        k = d <= np.percentile(d, 70)
+        x, y = pb[k], pa[i[k]]
+        mx, my = x.mean(axis=0), y.mean(axis=0)
+        den = float(((x - mx) ** 2).sum())
+        sc = float(((x - mx) * (y - my)).sum()) / den if den > 0 else 1.0
+        pb = (pb - mx) * min(1.2, max(0.8, sc)) + my
+    new = ta.query(pb)[0] / size
+    lost = cKDTree(pb).query(pa)[0] / size
+    return {"new": round(float((new > DRIFT_FAR).mean()), 4), "lost": round(float((lost > DRIFT_FAR).mean()), 4),
+            "max": round(float(max(new.max(), lost.max())), 4)}
 
 
 def geom_delta(a, b, longest_mm, n=20000, seed=0):

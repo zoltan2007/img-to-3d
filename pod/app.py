@@ -1960,6 +1960,11 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
             raise
         raise gr.Error(friendly_error("refine", e), duration=None, title="出錯了") from e
     nmeta = store.read_meta(nd) or nmeta
+    try:
+        nmeta["ultra"]["drift"] = scoring.drift(load_glb(os.path.join(d, meta["files"]["glb"])),
+                                                load_glb(os.path.join(nd, nmeta["files"]["glb"])))
+    except Exception as e:   # noqa: BLE001 — 量不到就只看其他三項
+        log("精修有沒有跑掉量不到：%r" % e)
     verdict, gwhy = autoopt.ultra_guard(meta, nmeta, score_cfg(), "原本那件")
     cmp_name = None
     src_det = os.path.join(d, meta["files"]["detail"]) if meta["files"].get("detail") else None
