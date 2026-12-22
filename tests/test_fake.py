@@ -4705,7 +4705,7 @@ def test_facefix_app_and_jobs():
     except gr.Error as e:
         assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
     ex = app.entry_extras(gid)
-    assert len(ex) == 15 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
+    assert len(ex) == 27 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
     stl0 = open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read()
     out = app.submit_facefix(gid, tap, 15, "normal", "fill", 80, None)
     assert len(out) == 16
@@ -5322,6 +5322,399 @@ def test_facepick_consensus():
     assert blue[:, t:t + 384].sum() > 4000 and blue[:, :384].sum() < 50, "藍框在第 2 個"
     assert red[:, :384].sum() > 800 and red[:, t:].sum() < 50, "紅線在第 1 個"
     assert np.abs(a[200, 2 * t + 200] - [200, 200, 204]).max() < 6, "沒有圖的那格是灰的"
+
+
+def _r7_app(name, faces=30000):
+    """app＋一件精細的（種子 44）＋照片上的一個框＋數背景程式收到幾個指令的清單。"""
+    import facepick
+    app = _ultra_app(name)
+    gid = _ultra_src(app, faces=faces)
+    d = store.entry_dir(app.OUT_DIR, gid)
+    cut = Image.open(os.path.join(d, "cutout.png")).convert("RGBA")
+    ys, xs = np.nonzero(np.asarray(cut)[..., 3] > 127)
+    y = int(ys.min() + 0.3 * (ys.max() - ys.min()))
+    x = int(np.median(xs[ys == y]))
+    box = facepick.box_from_tap(cut, x, y, 20)
+    assert box, "測試的框要點在主體上"
+    w = app.ARB.workers["refine"]
+    calls = []
+    orig = type(w).call
+
+    def spy(cmd, *a, **k):
+        if cmd in ("run", "sample", "decode"):
+            calls.append((cmd, k))
+        return orig(w, cmd, *a, **k)
+    w.call = spy
+    return app, gid, box, calls
+
+
+def _kinds(calls):
+    return {"run": sum(c == "run" for c, _k in calls), "sample": sum(c == "sample" for c, _k in calls),
+            "full": sum(c == "decode" and k["octree"] >= 768 for c, k in calls),
+            "small": sum(c == "decode" and k["octree"] < 768 for c, k in calls)}
+
+
+def _meta(app, gid):
+    return store.read_meta(store.entry_dir(app.OUT_DIR, gid))
+
+
+def _msg(e):
+    return str(e.message if hasattr(e, "message") else e)
+
+
+def test_refine_faces_basic():
+    """第七輪 §2.6：三個種子只取樣、只看頭，一個做成完整的 → 作品庫只多一件；候選、並排圖、時間都記下來。"""
+    import facepick
+    app, gid, box, calls = _r7_app("r7basic")
+    n0 = len(store.list_entries(app.OUT_DIR))
+    seen = []
+    view, files, info, nid, verdict = app.refine_faces(gid, 80, lambda f, desc="": seen.append((f, desc)), tries=3, box=box)
+    assert _kinds(calls) == {"run": 0, "sample": 3, "full": 1, "small": 6}, _kinds(calls)
+    assert len(store.list_entries(app.OUT_DIR)) == n0 + 1 and verdict == "better", info
+    m, src = _meta(app, nid), _meta(app, gid)
+    fc = m["ultra"]["face"]
+    assert fc["n"] == 3 and fc["index"] == 0 and fc["picked"] == 44 and fc["by"] == "default" and len(fc["cands"]) == 3
+    assert [c["seed"] for c in fc["cands"]] == [44, 45, 46]
+    assert all(c["ok"] and not c["error"] and set(c["drift"]) == {"new", "lost", "max"} and c["consensus"] is not None
+               for c in fc["cands"]), fc["cands"]
+    rd = app.face_run_dir(fc["run"])
+    have = sorted(os.listdir(rd))
+    assert [x for x in have if x.endswith(".lat")] == ["cand-%d.lat" % s for s in (44, 45, 46)], have
+    assert sum(x.endswith(".jpg") for x in have) == 3 and sum(x.endswith(".npy") for x in have) == 3, have
+    assert not [x for x in have if x.endswith((".ply", ".tmp"))], have
+    run = app.face_run(fc["run"])
+    assert run["from"] == gid and run["results"] == {"44": nid} and run["face"]["by"] == "tap"
+    im = Image.open(os.path.join(store.entry_dir(app.OUT_DIR, nid), m["files"]["face_cands"]))
+    assert im.size == (3 * facepick.TILE + 2 * facepick.GAP, facepick.TILE)
+    assert m["face"]["centre_n"] and m["face"]["run"] == fc["run"] and app.detail_centre(m, app.load_glb(
+        os.path.join(store.entry_dir(app.OUT_DIR, nid), m["files"]["glb"]))) is not None
+    u = m["ultra"]
+    assert all(u.get(k) is not None for k in ("secs_sample", "secs_prev", "secs_decode", "secs_post", "secs_total")), u
+    assert u["settings"]["num_latents"] == 32768 and u["settings"]["octree"] == 1024 and u["voxels_sha"] == "fake"
+    assert src["face_run"] == fc["run"] and src["ultra_last"]["gid"] == nid and "face" not in src
+    assert "臉試了 3 次，用的是第 1 個（種子 44）" in app.ultra_md_line(m)
+    assert "臉試了 3 次，這一件用的是第 1 個" in info and "改用這個臉" in info
+    assert any("第 2／3 個臉" in t for _f, t in seen) and all(0 <= f <= 1 for f, _t in seen)
+    fs = [f for f, _t in seen]
+    assert max(b - a for a, b in zip(fs[1:], fs)) < 0.06, "進度不要往回跳"
+    left = os.listdir(store.entry_dir(app.OUT_DIR, nid))
+    assert "src-detail.tmp.jpg" not in left and "refine-raw.ply" not in left, left
+    # 候選的圖真的不一樣、但是同一個相機
+    a, b = (np.asarray(Image.open(os.path.join(rd, "cand-%d.jpg" % s))).astype(int) for s in (44, 45))
+    assert a.shape == b.shape and np.abs(a - b).mean() > 0.2
+    # 換個種子再精修：跳過這三個已經算過的種子
+    assert app._reroll_check(nid)[1] == 47
+    # 一次的時間不算進「二次精修要多久」
+    assert app.ultra_typical()[1] == 0 and app.face_typical()["runs"] == 1
+
+
+def test_refine_faces_guard_and_fallback():
+    """第七輪：做成完整的才發現跑掉 → 自動換下一個候選（只解碼）；FACE_PREVIEW_GUARD 開著 → 一開始就不用那一個；
+    全部都跑掉 → 只做一件、原本那件留在畫面上，但是還是可以換別的臉。"""
+    app, gid, box, calls = _r7_app("r7guard")
+    old = app.FACE_PREVIEW_GUARD
+    try:
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44")
+        n0 = len(store.list_entries(app.OUT_DIR))
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=2, box=box)
+        m = _meta(app, nid)
+        fc = m["ultra"]["face"]
+        assert verdict == "better" and fc["by"] == "fallback" and fc["index"] == 1 and not m["candidate"], fc
+        assert "第 1 個臉做成完整的之後量到跑掉了，自動改用第 2 個" in info and "用的是第 2 個" in info
+        assert len(store.list_entries(app.OUT_DIR)) == n0 + 2 and _kinds(calls)["full"] == 2 and _kinds(calls)["sample"] == 2
+        first = _meta(app, app.face_run(fc["run"])["results"]["44"])
+        assert first["candidate"] and first["ultra"]["verdict"] == "worse" and not first["ultra"]["face"]["cands"][0]["ok"]
+        assert _meta(app, gid)["ultra_last"]["gid"] == nid
+        a = np.asarray(Image.open(os.path.join(store.entry_dir(app.OUT_DIR, nid), "face-cands.jpg"))).astype(int)
+        red = (a[..., 0] > 180) & (a[..., 1] < 90) & (a[..., 2] < 90)
+        assert red[:, :384].sum() > 800 and red[:, 388:].sum() < 50, "跑掉的那個畫紅線"
+        # 先量粗的整體就排除
+        app.FACE_PREVIEW_GUARD = True
+        calls.clear()
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=2, box=box)
+        fc = _meta(app, nid)["ultra"]["face"]
+        assert verdict == "better" and fc["index"] == 1 and fc["by"] == "default" and not fc["cands"][0]["ok"], fc
+        assert len(store.list_entries(app.OUT_DIR)) == n0 + 3 and _kinds(calls)["full"] == 1
+        # 全部都跑掉
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="44,45")
+        n1 = len(store.list_entries(app.OUT_DIR))
+        out = app.uface_current(gid, 80, 2, box)
+        assert out[3] == gid and "原本那件" in out[2] and len(store.list_entries(app.OUT_DIR)) == n1 + 1
+        src = _meta(app, gid)
+        assert src["ultra_last"]["verdict"] == "worse"
+        ex = app.entry_extras(gid)
+        assert ex[22]["visible"] and ex[23]["visible"] and len(ex[23]["choices"]) == 2, "畫面留在原本那件，還是可以換臉"
+    finally:
+        app.FACE_PREVIEW_GUARD = old
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+
+
+def test_refine_faces_auto_pick_flag():
+    """第七輪：自動挑（FACE_AUTO_PICK）出貨是關的 → 用第一個；打開 → 用跟大家最像的那個。所有實驗的開關出貨都是關的。"""
+    import facepick
+    app, gid, box, calls = _r7_app("r7auto")
+    assert (app.FACE_DETECT_ON, app.FACE_PREVIEW_GUARD, app.FACE_AUTO_PICK, app.HEAD_FINE_ON) == (False,) * 4
+    assert app.FACE_STEPS is None and app.FACE_GUIDANCE is None
+    cs = [{"lat": "x", "drift": None, "consensus": v} for v in (0.3, 0.1, 0.2)]
+    assert app.pick_default(cs) == 0 and app.pick_default([dict(cs[0], lat=None), cs[1]]) == 1
+    assert app.pick_default([dict(c, lat=None) for c in cs]) is None and app.pick_default([]) is None
+    orig = facepick.consensus
+    facepick.consensus = lambda depths: [0.3, 0.1, 0.2][:len(depths)]
+    try:
+        app.FACE_AUTO_PICK = True
+        assert app.pick_order(cs) == ([1, 2, 0], "auto") and app.pick_order(cs[:2]) == ([0, 1], "default")
+        nid = app.refine_faces(gid, 80, None, tries=3, box=box)[3]
+        fc = _meta(app, nid)["ultra"]["face"]
+        assert fc["index"] == 1 and fc["by"] == "auto" and fc["picked"] == 45, fc
+        assert _meta(app, nid)["params"]["seed_from"] == 44
+        assert "最像" in app.face_plan_md(_meta(app, gid), 3) and "由你挑" not in app.face_plan_md(_meta(app, gid), 3)
+        # 其他實驗的設定真的會送到背景程式
+        app.FACE_AUTO_PICK = False
+        app.FACE_STEPS, app.FACE_GUIDANCE, app.HEAD_FINE_ON = 50, 3.0, True
+        calls.clear()
+        nid = app.refine_faces(gid, 80, None, tries=2, box=box)[3]
+        k = [k for c, k in calls if c == "sample"][0]
+        assert k["steps"] == 50 and k["guidance"] == 3.0 and k["head_fine"] and k["head"]["r"] > 0 and len(k["head"]["c"]) == 3
+        assert _meta(app, nid)["ultra"]["settings"]["steps"] == 50 and _meta(app, nid)["ultra"]["face"]["index"] == 0
+    finally:
+        facepick.consensus = orig
+        app.FACE_AUTO_PICK, app.FACE_STEPS, app.FACE_GUIDANCE, app.HEAD_FINE_ON = False, None, None, False
+
+
+def test_face_pick_job():
+    """第七輪：「改用這個臉」→ 從留著的資料做成完整的一件，不重新取樣；再按一次 → 直接給那一件；
+    資料清掉了 → 說清楚；候選超過期限才清、小圖和 run.json 留著；Telegram 多傳一張並排圖。"""
+    import gradio as gr
+    app, gid, box, calls = _r7_app("r7pick")
+
+    class Note(object):
+        enabled, base_url, sent = True, "", []
+
+        def send(self, text, photo=None, button=None, wait=False):
+            Note.sent.append((text, photo))
+    old_note, old_min = app.NOTE, app._min_secs
+    app.NOTE, app._min_secs = Note(), lambda: 0.0
+    try:
+        app.submit_ultra(gid, 80, None, False, None, None, True, box, 3, 20)
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 180)
+        assert j["kind"] == "uface" and j["slot"] == "single" and j["status"] == "done", j.get("error")
+        assert j["title"].startswith("二次精修（臉試 3 次）・") and j["title"].endswith("種子 44"), j["title"]
+        nid = j["entries"][0]
+        time.sleep(0.2)
+        assert [p for _t, p in Note.sent if p and p.endswith("face-cands.jpg")], Note.sent
+        assert _meta(app, gid)["face"] == {"v": 1, "by": "tap", "box": list(box), "pct": 20.0}
+        rs = app.render_single()
+        assert rs[10] == nid and "改用這個臉" in rs[2]
+        ex = app.entry_extras(nid)
+        assert len(ex) == 27 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
+        assert ex[23]["choices"] == [("第 2 個（種子 45）", 1), ("第 3 個（種子 46）", 2)] and ex[23]["value"] == 1
+        assert ex[24]["visible"] and "不用重算" in ex[25]["value"] and "候選留到 20" in ex[25]["value"], ex[25]
+        calls.clear()
+        out = app.submit_upick(nid, 2, 80, None)
+        assert len(out) == 16
+        j2 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+        assert j2["kind"] == "upick" and j2["status"] == "done" and "第 3 個臉" in j2["title"], j2.get("error")
+        n2 = j2["entries"][0]
+        m2 = _meta(app, n2)
+        assert _kinds(calls) == {"run": 0, "sample": 0, "full": 1, "small": 0}, _kinds(calls)
+        assert m2["ultra"]["face"]["by"] == "user" and m2["ultra"]["face"]["index"] == 2 and m2["params"]["seed"] == 46
+        assert m2["refined_from"] == gid and m2["group"] == _meta(app, nid)["group"] and _meta(app, nid)["files"]["glb"]
+        assert m2["ultra"].get("secs_sample") is None and m2["ultra"]["secs_decode"] is not None
+        n_before = len(store.list_entries(app.OUT_DIR))
+        calls.clear()
+        _v, _f, info, again, _vd = app.face_pick(nid, 2, 80)
+        assert again == n2 and not calls and len(store.list_entries(app.OUT_DIR)) == n_before and "已經做成完整的一件" in info
+        # 作品庫的按鈕
+        app.submit_gupick(nid, 1, 80)
+        j3 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+        assert j3["kind"] == "gupick" and j3["status"] == "done", j3.get("error")
+        g = app.render_gallery("x", "all", False, 60, None, None)
+        assert g[5] == j3["entries"][0] and "換了臉的那一件做好了" in g[8], (g[5], g[8])
+    finally:
+        app.NOTE, app._min_secs = old_note, old_min
+    for bad, want in (((nid, None), "先選"), ((nid, 9), "已經清掉"), ((gid, 1), "沒有臉的候選")):
+        try:
+            app.submit_upick(bad[0], bad[1], 80, None)
+            raise AssertionError("要擋：%r" % (bad,))
+        except gr.Error as e:
+            assert want in _msg(e), _msg(e)
+    # 清理：沒到期不動；days=0 → 只清 latent 和深度圖
+    run = _meta(app, nid)["ultra"]["face"]["run"]
+    rd = app.face_run_dir(run)
+    assert app.face_cleanup(app.OUT_DIR, 14, log=lambda *a: None) == 0 and os.path.exists(os.path.join(rd, "cand-45.lat"))
+    time.sleep(0.05)
+    assert app.face_cleanup(app.OUT_DIR, 0, log=lambda *a: None) == 1
+    left = os.listdir(rd)
+    assert not [x for x in left if x.endswith((".lat", ".npy"))] and "run.json" in left and "cand-45.jpg" in left, left
+    store.delete_entry(app.OUT_DIR, n2)
+    try:
+        app.face_pick(nid, 2, 80)
+        raise AssertionError("資料清掉了要說")
+    except gr.Error as e:
+        assert "這個候選的資料已經清掉了（只留 14 天）" in _msg(e) and "換個種子再精修一次" in _msg(e)
+    store.delete_entry(app.OUT_DIR, j3["entries"][0])
+    ex = app.entry_extras(nid)
+    assert not ex[23]["visible"] and not ex[24]["visible"] and "候選已經清掉了" in ex[25]["value"] and ex[22]["visible"]
+
+
+def test_refine_faces_failures():
+    """第七輪 §3：臉對不到模型上 → 照一般的做一次、說清楚；中間一個種子失敗 → 用做好的；第一個顯示記憶體不足 → 整批改省記憶體；
+    怎樣都不夠 → 中文錯誤、作品庫沒有做一半的東西；頭解不出來 → 灰格子，還是可以用。"""
+    import facepick
+    import gradio as gr
+    app, gid, box, calls = _r7_app("r7fail")
+    w = app.ARB.workers["refine"]
+    orig = facepick.locate
+    facepick.locate = lambda *a, **k: None
+    try:
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=3, box=box)
+    finally:
+        facepick.locate = orig
+    assert verdict == "better" and _kinds(calls) == {"run": 1, "sample": 0, "full": 0, "small": 0} and app.FACE_NOT_FOUND in info
+    assert "face" not in _meta(app, nid)["ultra"] and not os.path.exists(os.path.join(app.OUT_DIR, "_face"))
+    spy = w.call
+
+    def flaky(cmd, *a, **k):
+        if cmd == "sample" and k["seed"] == 45:
+            raise gpu.WorkerError("假的錯誤")
+        if cmd == "decode" and k.get("bounds") and "cand-46" in k["latents"]:
+            raise gpu.WorkerError("頭解不出來")
+        return spy(cmd, *a, **k)
+    w.call = flaky
+    try:
+        _v, _f, info, nid, verdict = app.refine_faces(gid, 80, None, tries=3, box=box)
+    finally:
+        w.call = spy
+    fc = _meta(app, nid)["ultra"]["face"]
+    assert verdict == "better" and fc["index"] == 0 and "第 2 個沒算出來" in info, info
+    assert fc["cands"][1]["error"] and not fc["cands"][1]["ok"] and fc["cands"][2]["ok"]
+    assert fc["cands"][2]["consensus"] is None and app.face_run(fc["run"])["cands"][2]["tile"] is None
+    assert app.entry_extras(nid)[23]["choices"] == [("第 3 個（種子 46）", 2)], "沒算出來的不能選，沒有圖的可以"
+    # 顯示記憶體不足
+    _worker_env(app, IMG3D_FAKE_REFINE_OOM=1)
+    try:
+        calls.clear()
+        nid = app.refine_faces(gid, 80, None, tries=2, box=box)[3]
+        m = _meta(app, nid)
+        assert m["ultra"]["lowered"] == "oom" and m["params"]["num_latents"] == 16384 and m["params"]["octree"] == 768
+        assert [k["num_latents"] for c, k in calls if c == "sample"] == [32768, 16384, 16384] and len(m["ultra"]["face"]["cands"]) == 2
+        assert "省記憶體" in app.ultra_md_line(m)
+        _worker_env(app, IMG3D_FAKE_REFINE_OOM=2)
+        n0 = len(store.list_entries(app.OUT_DIR))
+        try:
+            app.refine_faces(gid, 80, None, tries=3, box=box)
+            raise AssertionError("應該失敗")
+        except gr.Error as e:
+            assert "顯示記憶體不足" in _msg(e) and "原本那一件還在" in _msg(e)
+        assert len(store.list_entries(app.OUT_DIR)) == n0
+    finally:
+        _worker_env(app, IMG3D_FAKE_REFINE_OOM=None)
+    try:
+        app.refine_faces(gid, 80, None, tries=3)
+        raise AssertionError("沒有框要擋")
+    except gr.Error as e:
+        assert "先在照片上點一下臉的中間" in _msg(e)
+
+
+def test_face_ui_plan_and_submit():
+    """第七輪 §2.7：計畫（時間、價錢隨次數變多）、照片上點臉、送出；沒勾 → 跟以前一樣的工作；自動找臉關著就完全不碰分類器。"""
+    import facepick
+    import gradio as gr
+    app, gid, box, calls = _r7_app("r7ui")
+    m = _meta(app, gid)
+    import prefs
+    prefs.save(app.PREFS_PATH, {"price_usd_hr": 0.22})
+    detect = facepick.detect
+    seen = []
+    facepick.detect = lambda im: seen.append(1) or tuple(box)
+    queued = []
+    acc = app._accepted
+    app._accepted = lambda kind, title, args, files=None, extra=None: queued.append((kind, title, args, files, extra))
+    try:
+        plans = [app.face_plan_md(m, n) for n in (2, 3, 4)]
+        assert "算 3 次" in plans[1] and "約 20 分鐘、約 US$0.07" in plans[1] and "時間是估的" in plans[1], plans[1]
+        assert "約 7 分鐘，不用重算" in plans[1] and "由你挑" in plans[1]
+        secs = [app.face_secs(n) for n in (2, 3, 4)]
+        assert secs[0] < secs[1] < secs[2] and app.pick_secs() < secs[0]
+        prefs.save(app.PREFS_PATH, {"price_usd_hr": 0})
+        assert "US$" not in app.face_plan_md(m, 3) and app.face_plan_md(_meta(app, gid), "x") == app.face_plan_md(m, 3)
+        # 關著：不自動找
+        assert app.face_of(m) is None and not seen
+        ex = app.entry_extras(gid)
+        assert len(ex) == 27 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
+        assert not ex[22]["visible"] and not ex[23]["visible"] and not ex[24]["visible"] and not ex[25]["visible"]
+        o = app.face_open(gid, True, 3)
+        assert o[0]["visible"] and o[1]["value"] is not None and o[2] is None and o[4] == "請在照片上點一下臉的中間。" and "臉多試" in o[5]
+        assert not app.face_open(gid, False)[0]["visible"] and not seen
+        # 點：背景 → 提示；主體 → 框；滑桿 → 中心不動
+        im = o[1]["value"]
+        cut = Image.open(os.path.join(store.entry_dir(app.OUT_DIR, gid), "cutout.png"))
+        k = im.width / float(cut.width)
+        _im, b, hint = app.face_place(gid, [2, 2], 20)
+        assert b is None and hint == app.FACE_MISS
+        cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+        pic, b, hint = app.face_place(gid, [cx * k, cy * k], 20)
+        assert max(abs(p - q) for p, q in zip(b, box)) <= 2 and "二次精修" in hint, (b, box)
+        a = np.asarray(pic["value"]).astype(int)
+        assert ((a[..., 0] > 180) & (a[..., 1] < 90) & (a[..., 2] < 90)).sum() > 200, "紅框"
+        _im, b2 = app.face_resize(gid, b, 10)
+        assert abs(b2[2] - b[2] / 2) <= 2 and abs(b2[0] + b2[2] / 2 - (b[0] + b[2] / 2)) <= 1
+        assert app.face_resize(gid, None, 10)[1] is None
+        # 送出：沒勾 → 跟以前一模一樣
+        app.submit_ultra(gid, 80, None, False, None, 12, False, box, 3, 8)
+        app.submit_gultra(gid, 80, False, None, 12, False, box, 3, 8)
+        assert queued[0][0] == "ultra" and queued[0][2] == {"gid": gid, "longest_mm": 80} and queued[0][3] is None
+        assert queued[0][1].startswith("二次精修（超細）") and queued[1][0] == "gultra" and queued[1][2] == {"gid": gid, "mm": 80}
+        assert "face" not in _meta(app, gid)
+        try:
+            app.submit_ultra(gid, 80, None, False, None, 12, True, None, 3, 8)
+            raise AssertionError("勾了沒點要擋")
+        except gr.Error as e:
+            assert "先在照片上點一下臉的中間" in _msg(e)
+        app.submit_ultra(gid, 80, None, False, None, 12, True, box, 4, 20)
+        app.submit_gultra(gid, 80, False, None, 12, True, box, 2, 20)
+        assert queued[2][0] == "uface" and queued[2][2] == {"gid": gid, "longest_mm": 80, "tries": 4, "box": list(box)}
+        assert queued[3][0] == "guface" and queued[3][2] == {"gid": gid, "mm": 80, "tries": 2, "box": list(box)}
+        assert _meta(app, gid)["face"]["by"] == "tap"
+        ex = app.entry_extras(gid)
+        assert ex[15]["value"] is False, "自己點過的不預先勾"
+        assert app.face_open(gid, True, 3)[2] == list(box), "下次打開框還在"
+        # 打開自動找臉（實驗 GD 過了才會）：預先勾好、只找一次
+        store.update_meta(app.OUT_DIR, gid, face=None)
+        app.FACE_DETECT_ON = True
+        ex = app.entry_extras(gid)
+        assert ex[15]["value"] is True and ex[16]["visible"] and ex[18] == list(box) and len(seen) == 1
+        app.entry_extras(gid)
+        assert len(seen) == 1 and _meta(app, gid)["face"]["by"] == "auto"
+        facepick.detect = lambda im: None
+        store.update_meta(app.OUT_DIR, gid, face=None)
+        ex = app.entry_extras(gid)
+        assert ex[15]["value"] is False and "沒有自動找到臉" in app.face_open(gid, True, 3)[4]
+        # 沒裝二次精修 → 全部看不到
+        app.set_refiner(False)
+        assert not app.entry_extras(gid)[15]["visible"] and app.face_plan_md(m, 3) == ""
+    finally:
+        app._accepted, facepick.detect, app.FACE_DETECT_ON = acc, detect, False
+        app.set_refiner(True)
+
+
+def test_no_face_path_untouched():
+    """第七輪 §2.8：沒勾「臉多試幾次」→ 背景程式只收到一次 run、參數跟以前一樣；沒有 _face 資料夾、meta 沒有 face。"""
+    app, gid, _box, calls = _r7_app("r7none")
+    app.submit_ultra(gid, 80, None, False, None, 12, False, None, 3, 8)
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j["kind"] == "ultra" and j["status"] == "done", j.get("error")
+    assert _kinds(calls) == {"run": 1, "sample": 0, "full": 0, "small": 0}
+    k = dict(calls[0][1])
+    k.pop("on_progress")
+    assert set(k) == {"timeout", "image", "mesh", "out", "seed", "steps", "num_latents", "octree", "chunk"} and k["seed"] == 44, k
+    nid = j["entries"][0]
+    m, src = _meta(app, nid), _meta(app, gid)
+    assert "face" not in m and "face" not in m["ultra"] and "face_cands" not in m["files"]
+    assert "face" not in src and "face_run" not in src and not os.path.exists(os.path.join(app.OUT_DIR, "_face"))
+    ex = app.entry_extras(nid)
+    assert len(ex) == 27 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
+    assert app.detail_centre(m, None) is None and app.entry_extras(None)[15]["visible"] is False
 
 
 def _stop_jobs():

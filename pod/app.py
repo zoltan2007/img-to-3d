@@ -44,13 +44,14 @@ import time
 import numpy as np
 import trimesh
 import gradio as gr
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import autoopt                  # noqa: E402
 import facefix                  # noqa: E402
+import facepick
 import gallery_store as store   # noqa: E402
 import gpu_arbiter as gpu       # noqa: E402
 import hy21                     # noqa: E402
@@ -163,6 +164,27 @@ FACEFIX_NOTHING = "這個範圍裡沒有要填的凹痕，沒有存新的。"
 FACEFIX_ABOUT = ("二次精修有時會把「畫」在臉上的眼睛、嘴巴刻成凹痕，看起來像面具。這個工具只在你點的範圍裡，"
                  "把凹下去的地方填平；鼻子、嘴唇這些凸出來的不會動。不用顯卡，通常不到一分鐘。原本那件會留著。"
                  "（它只是把一塊表面整平，不會幫你雕出眼睛，也不是模型學會了什麼。）")
+# 第七輪：臉多試幾次（spec-round7 §2.4）。標「實驗」的都還沒在真的顯卡上驗證，過了才打開
+FACE_TRIES = (2, 3, 4)          # 可以選幾次
+FACE_TRIES_DEFAULT = 3
+FACE_FALLBACKS = 1              # 預設那個做完才發現跑掉 → 最多再換幾個候選做完整的（只解碼，不重算）
+FACE_KEEP_DAYS = 14             # 沒做成完整一件的候選留幾天
+FACE_DIR = "_face"              # outputs/_face/<run>/
+FACE_DETECT_ON = False          # 自動在照片上找臉：實驗 GD
+FACE_PREVIEW_GUARD = False      # 用「先解出來的粗的整體」量有沒有跑掉、先排除：實驗 G1
+FACE_AUTO_PICK = False          # 預設用「跟其他幾個最像的」那個臉：實驗 G2
+FACE_STEPS = None               # 臉多試幾次時的步數（None = 跟平常一樣 30）：實驗 G4
+FACE_GUIDANCE = None            # 同上（None = 上游的 5.0）：實驗 G4
+HEAD_FINE_ON = False            # 頭的部分用比較細的體素：實驗 G5
+PREVIEW_OCTREE = 256            # 粗的整體（量跑掉用）
+FACE_PCT = (4, 20, 8)           # 框的大小滑桿（%，最小、最大、預設）
+FACE_CANDS = "face-cands.jpg"   # 候選並排（放在做出來的那一件裡）
+FACE_STRIP_MD = "**臉的候選**（左到右 1、2、3；藍框是這一件，紅線是量到跑掉的；兩指放大看得比較清楚）"
+FACE_NO_BOX = "先在照片上點一下臉的中間"
+FACE_MISS = "沒有點到主體，再點一次。"
+FACE_NOT_FOUND = "找不到臉在模型上的位置，這次照一般的二次精修做（一次）。"
+FACE_GONE = "這個候選的資料已經清掉了（只留 %d 天）。可以用「換個種子再精修一次」重算。" % FACE_KEEP_DAYS
+
 REROLL_LINE = "同一個形狀、同一張照片，換一組亂數重新長細節。臉可能變好也可能變差；兩件都會留著，你挑。"
 
 
@@ -1157,12 +1179,15 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
 
 
 def detail_centre(meta, mesh):
-    """第六輪：細節圖放大哪裡。這筆（或它修平自／精修自的那筆）做過臉部修平 → 點的那個地方（模型座標）；沒有 → None（頭）。"""
+    """第六輪：細節圖放大哪裡。這筆（或它修平自／精修自的那筆）做過臉部修平 → 點的那個地方（模型座標）；
+    第七輪：臉多試幾次的結果 → 臉的位置；沒有 → None（頭）。"""
     seen, m = set(), meta
     try:
         while m and m.get("id") not in seen:
             seen.add(m.get("id"))
             cn = (m.get("facefix") or {}).get("centre_n")
+            if cn is None:
+                cn = (m.get("face") or {}).get("centre_n")
             if cn is not None:
                 return facefix.denormalise_centre(mesh, cn)
             nxt = m.get("fixed_from") or m.get("refined_from")
@@ -1776,7 +1801,7 @@ def ultra_typical(n=5):
     xs = []
     for m in store.list_entries(OUT_DIR):
         u = m.get("ultra") or {}
-        if u.get("secs_total"):
+        if u.get("secs_total") and not u.get("face"):          # 臉多試幾次的另外算（face_typical）
             xs.append(float(u["secs_total"]))
         if len(xs) >= n:
             break
@@ -1784,6 +1809,18 @@ def ultra_typical(n=5):
         return float(autoopt.GUESS["ultra"]), len(xs)
     import statistics
     return statistics.median(xs), len(xs)
+
+
+def _cost_md(secs):
+    """「、約 US$0.04（NT$1）」；沒有設定每小時多少錢 → 空字串。"""
+    try:
+        price = float(P().get("price_usd_hr") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if price <= 0:
+        return ""
+    usd = secs / 3600.0 * price
+    return "、約 US$%.2f（NT$%.0f）" % (usd, usd * float((P().get("auto") or {}).get("usd_twd") or 32.0))
 
 
 def ultra_plan_md(meta):
@@ -1798,13 +1835,7 @@ def ultra_plan_md(meta):
     secs, n = ultra_typical()
     t = "約 %d 分鐘%s" % (max(1, round(secs / 60.0)), "（依你之前 %d 次）" % n if n >= 2 else
                         "（RTX 3090 上量的 6 分半＋整理網格，第一次是估的）")
-    try:
-        price = float(P().get("price_usd_hr") or 0)
-    except (TypeError, ValueError):
-        price = 0.0
-    if price > 0:
-        usd = secs / 3600.0 * price
-        t += "、約 US$%.2f（NT$%.0f）" % (usd, usd * float((P().get("auto") or {}).get("usd_twd") or 32.0))
+    t += _cost_md(secs)
     _st, note = refine_settings()
     extra = ""
     if meta.get("model") == "trellis2":
@@ -1844,25 +1875,28 @@ def subject_px_line(s):
     return t
 
 
-def _run_refiner(mesh_path, cut, out, settings, seed, prog, note=None):
-    """叫背景程式做二次精修。預設設定顯示記憶體不足 → 背景程式重開（arbiter：poisoned）→ 改用省記憶體的再一次。
+def _call_refiner(cmd, prog, settings, note=None, ladder=True, over=None, show=None, **kw):
+    """叫背景程式做一個指令（run／sample／decode）。顯示記憶體不足 → 背景程式重開（arbiter：poisoned）→ 改用省記憶體的
+    設定再一次（ladder=False：不要再試，直接丟出去）。over：蓋在每一級設定上面的值；show(f, desc)：執行中的進度。
     回傳 (背景程式的結果, 實際用的設定, lowered, 各階段秒數)。lowered：None／"small_card"／"oom"。"""
     stages = {}
     tries = [dict(settings)]
-    if settings != REFINE_REDUCED:
+    if ladder and settings != REFINE_REDUCED:
         tries.append(dict(REFINE_REDUCED))
     lowered = "small_card" if note else None
-    for i, st in enumerate(tries):
+    for i, base in enumerate(tries):
+        st = dict(base, **(over or {}))
         t0 = time.time()
         try:
             with ARB.use("refine", lambda f, desc="": stage(prog, 0.05 + 0.15 * float(f), 2,
                                                              desc or "載入二次精修")) as w:
                 stages["load"] = round(stages.get("load", 0) + time.time() - t0, 2)
                 t1 = time.time()
-                stage(prog, 0.2, 3, "二次精修中（約 %d 分鐘）" % max(1, round(ultra_typical()[0] / 60.0)))
-                r = w.call("run", on_progress=lambda f, desc="": stage(prog, 0.2 + 0.55 * float(f), 3,
-                                                                      desc or "二次精修中"),
-                           timeout=REFINE_TIMEOUT, image=cut, mesh=mesh_path, out=out, seed=int(seed), **st)
+                if show is None:
+                    stage(prog, 0.2, 3, "二次精修中（約 %d 分鐘）" % max(1, round(ultra_typical()[0] / 60.0)))
+                r = w.call(cmd, on_progress=show or (lambda f, desc="": stage(prog, 0.2 + 0.55 * float(f), 3,
+                                                                              desc or "二次精修中")),
+                           timeout=REFINE_TIMEOUT, **dict(kw, **st))
                 stages["generate"] = round(stages.get("generate", 0) + time.time() - t1, 2)
             return r, st, lowered, stages
         except gpu.WorkerError as e:
@@ -1874,17 +1908,16 @@ def _run_refiner(mesh_path, cut, out, settings, seed, prog, note=None):
             raise
 
 
+def _run_refiner(mesh_path, cut, out, settings, seed, prog, note=None):
+    """一般的二次精修：網格＋去背圖 → 一個新的網格（背景程式的 run）。回傳跟 _call_refiner 一樣。"""
+    return _call_refiner("run", prog, settings, note, image=cut, mesh=mesh_path, out=out, seed=int(seed))
+
+
 REFINE_ENGINES = ("ultrashape",)     # 第六輪：引擎表（Direct3D-V3 要等實驗 D 過了才加，spec-round6 §6.5）
 
 
-def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engine=None, image=None):
-    """二次精修：這一筆的網格＋同一張去背圖 → 背景程式（UltraShape）重新長細節 → 簡化到列印面數 → 修補 → 報告 → 評分
-    → 細節圖 → 同一組的新一筆（refined_from，品質「超細」）。原本那筆不動。
-    把關（autoopt.ultra_guard）：輪廓掉太多、要最後手段修補、多出很多塊 → 新的那筆只當候選。
-    auto：自動優化傳進來的 meta.auto（新的一筆先當候選，最後由自動優化標最好的）。
-    第六輪：seed（None = 這筆的種子；「換個種子再精修」傳別的）、engine（None = "ultrashape"）、
-    image（給了 → 精修用這張圖代替 cutout.png，例如抹平彩繪的那張；存成新一筆的 cutout-refine.png，評分還是用 cutout.png）。
-    回傳 (預覽, 檔案, 說明, 新 id, verdict)。"""
+def _refine_check(gid, longest_mm=None, seed=None, engine=None, image=None):
+    """二次精修前的檢查＋要用的設定（還沒有建立新的一筆）。不行 → gr.Error（中文）。"""
     d, meta, _ = _detail(gid)
     if not meta:
         raise gr.Error("找不到這筆作品")
@@ -1896,8 +1929,6 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
     pr = dict(meta.get("params") or {})
     po = dict(meta.get("print_opts") or {})
     po = print_opts(longest_mm or po.get("longest_mm", 80), po.get("repair", True), po.get("flat_pct", 0))
-    prog = progress or (lambda *a, **k: None)
-    model = meta.get("model")
     settings, note = refine_settings()
     engine = engine or "ultrashape"
     if engine not in REFINE_ENGINES:
@@ -1906,32 +1937,47 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
     seed = src_seed if seed is None else int(seed) % 2**31
     if image and not os.path.exists(image):
         raise gr.Error("精修要用的圖不見了，再按一次")
+    return {"gid": gid, "d": d, "meta": meta, "pr": pr, "po": po, "settings": settings, "note": note, "engine": engine,
+            "seed": seed, "src_seed": src_seed, "image": image, "cut": image or os.path.join(d, "cutout.png"),
+            "mesh": os.path.join(d, meta["files"]["glb"])}
+
+
+def _refine_begin(job, auto=None):
+    """建立新的一筆（精修的結果要放的地方）：複製照片、寫好參數。job = _refine_check 的結果，會補上 nd、nmeta、p。"""
+    d, meta, pr, image = job["d"], job["meta"], job["pr"], job["image"]
     faces_ui = _faces_ui(pr)
-    nd, nmeta = new_entry(meta.get("mode") or "single", model, meta.get("group") or gid)
+    nd, nmeta = new_entry(meta.get("mode") or "single", meta.get("model"), meta.get("group") or job["gid"])
     for name in ("input.png", "cutout.png", "thumb.jpg"):
         if os.path.exists(os.path.join(d, name)):
             shutil.copy(os.path.join(d, name), os.path.join(nd, name))
-    p = {"seed": seed, "preset": "ultra", "refiner": engine, "from_preset": pr.get("preset"),
+    p = {"seed": job["seed"], "preset": "ultra", "refiner": job["engine"], "from_preset": pr.get("preset"),
          "faces": face_budget("ultra", faces_ui) or FACE_MAX, "faces_ui": faces_ui}
-    if seed != src_seed:
-        p["seed_from"] = src_seed                      # 換個種子再精修
+    if job["seed"] != job["src_seed"]:
+        p["seed_from"] = job["src_seed"]               # 換個種子再精修
     cut = os.path.join(d, "cutout.png")
     if image:
         shutil.copy(image, os.path.join(nd, "cutout-refine.png"))
         cut = os.path.join(nd, "cutout-refine.png")
         p["image"] = "flattened"
-    p.update(settings)
-    nmeta.update(refined_from=gid, prep=meta.get("prep"), text=meta.get("text"), params=p, views=["front"])
+    p.update(job["settings"])
+    nmeta.update(refined_from=job["gid"], prep=meta.get("prep"), text=meta.get("text"), params=p, views=["front"])
     nmeta["files"]["thumb"] = "thumb.jpg"
     if auto:
         nmeta["auto"] = dict(auto)
         nmeta["candidate"] = True
-    t0 = time.time()
+    job.update(nd=nd, nmeta=nmeta, p=p, cut=cut, auto=auto)
+    return job
+
+
+def _refine_finish(job, make, prog, t0, before=None, after=None, kept="原本那件"):
+    """make(要寫的 .ply) → (背景程式的結果, 用的設定, lowered, 各階段秒數)；之後：簡化 → 修補 → 報告 → 評分 → 細節圖 → 把關 → 存檔。
+    第七輪：before(nmeta) 在存檔前、after(nmeta, 資料夾) 在把關之後（臉多試幾次要多記一些東西）；
+    kept：沒過的時候畫面留在哪一件。回傳 (預覽, 檔案, 說明, 新 id, verdict)。失敗 → 新的那筆整個刪掉。"""
+    gid, d, meta, nd, nmeta, p = (job[k] for k in ("gid", "d", "meta", "nd", "nmeta", "p"))
+    engine, seed, image, auto = job["engine"], job["seed"], job["image"], job["auto"]
     raw_ply = os.path.join(nd, "refine-raw.ply")
     try:
-        stage(prog, 0.02, 1, "準備（原本的網格、去背圖）")
-        r, used, lowered, stages = _run_refiner(os.path.join(d, meta["files"]["glb"]), cut,
-                                                raw_ply, settings, seed, prog, note)
+        r, used, lowered, stages = make(raw_ply)
         p.update(used)
         mesh = trimesh.load(raw_ply, force="mesh", process=False)
         os.remove(raw_ply)
@@ -1943,23 +1989,23 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
             t2 = time.time()
             mesh = simplify(mesh, p["faces"])
             stages["simplify"] = round(time.time() - t2, 2)
-        nmeta["ultra"] = {"from": gid, "settings": used, "lowered": lowered, "note": note, "engine": engine,
-                          "seed": seed, "reroll": seed != src_seed, "image": "flattened" if image else "cutout",
+        nmeta["ultra"] = {"from": gid, "settings": used, "lowered": lowered, "note": job["note"], "engine": engine,
+                          "seed": seed, "reroll": seed != job["src_seed"], "image": "flattened" if image else "cutout",
                           "watertight_raw": r.get("watertight_raw"), "faces_raw": raw,
-                          "secs_refine": r.get("secs"), "vram_peak_gb": r.get("vram_peak_gb")}
+                          "secs_refine": r.get("secs"), "vram_peak_gb": r.get("vram_peak_gb"),
+                          "voxels": r.get("voxels"), "voxels_sha": r.get("voxels_sha")}
+        if before:
+            before(nmeta)
         stage(prog, 0.82, 4)
-        view, files = write_outputs(nd, nmeta, mesh, po, time.time() - t0,
+        view, files = write_outputs(nd, nmeta, mesh, job["po"], time.time() - t0,
                                     {"faces_raw": raw, "stages": stages, "vram_peak_gb": r.get("vram_peak_gb")}, prog)
     except Exception as e:
         shutil.rmtree(nd, ignore_errors=True)
         log("二次精修失敗：%r" % e)
-        if ARB is not None and (is_oom(e) or (isinstance(e, gpu.WorkerError) and e.oom)):
-            ARB._empty_cache()
-            raise gr.Error("二次精修顯示記憶體不足（省記憶體的設定也不夠）。原本那一件還在。", duration=None,
-                           title="記憶體不足") from e
-        if isinstance(e, gr.Error):
+        err = _refine_error(e)
+        if err is e:
             raise
-        raise gr.Error(friendly_error("refine", e), duration=None, title="出錯了") from e
+        raise err from e
     nmeta = store.read_meta(nd) or nmeta
     try:
         nmeta["ultra"]["drift"] = scoring.drift(load_glb(os.path.join(d, meta["files"]["glb"])),
@@ -1972,10 +2018,12 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
     new_det = os.path.join(nd, nmeta["files"]["detail"]) if nmeta["files"].get("detail") else None
     if src_det and new_det:
         try:
-            if render.compare_strip([src_det, new_det], os.path.join(nd, "compare.jpg")):
+            if render.compare_strip([_src_detail(job, nmeta, src_det), new_det], os.path.join(nd, "compare.jpg")):
                 cmp_name = "compare.jpg"
         except Exception as e:   # noqa: BLE001 — 比較圖失敗不影響成品
             log("精修前後比較圖失敗：%r" % e)
+        if os.path.exists(os.path.join(nd, SRC_DETAIL_TMP)):
+            os.remove(os.path.join(nd, SRC_DETAIL_TMP))
     secs = round(time.time() - t0, 1)
     u = dict(nmeta.get("ultra") or {}, verdict=verdict, why=gwhy, secs_total=secs,
              score_before=(meta.get("score") or {}).get("sil"), score_after=(nmeta.get("score") or {}).get("sil"))
@@ -1985,12 +2033,58 @@ def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engi
     if image:
         nmeta["files"]["refine_input"] = "cutout-refine.png"
     nmeta["candidate"] = True if auto else verdict != "better"
+    if after:
+        after(nmeta, nd)
     store.write_meta(nd, nmeta)
     store.update_meta(OUT_DIR, gid, ultra_last={"gid": nmeta["id"], "verdict": verdict, "why": gwhy})
     info = result_md(nmeta) + "\n\n已存進「作品庫」（`%s`）。" % nmeta["id"] + "\n\n" + ultra_md_line(nmeta)
     if verdict != "better":
-        info += "\n\n上面的預覽和下載是**原本那件**；超細那件在作品庫，標成候選。"
+        info += "\n\n上面的預覽和下載是**%s**；超細那件在作品庫，標成候選。" % kept
     return view, files, info, nmeta["id"], verdict
+
+
+def _refine_error(e):
+    """二次精修失敗 → 給使用者看的 gr.Error（顯示記憶體不足另外說）。"""
+    if ARB is not None and (is_oom(e) or (isinstance(e, gpu.WorkerError) and e.oom)):
+        ARB._empty_cache()
+        return gr.Error("二次精修顯示記憶體不足（省記憶體的設定也不夠）。原本那一件還在。", duration=None,
+                        title="記憶體不足")
+    if isinstance(e, gr.Error):
+        return e
+    return gr.Error(friendly_error("refine", e), duration=None, title="出錯了")
+
+
+SRC_DETAIL_TMP = "src-detail.tmp.jpg"
+
+
+def _src_detail(job, nmeta, src_det):
+    """精修前後比較圖左邊那張。新的那件放大的是臉（第七輪：meta.face）→ 原本那件也用同一個地方重畫一張（暫存）；不是 → 照舊。"""
+    cn = (nmeta.get("face") or {}).get("centre_n")
+    if cn is None:
+        return src_det
+    mesh = load_glb(job["mesh"])
+    out = os.path.join(job["nd"], SRC_DETAIL_TMP)
+    render.detail_sheet(mesh, out, (nmeta.get("score") or {}).get("view") or (job["meta"].get("score") or {}).get("view"),
+                        centre=facefix.denormalise_centre(mesh, cn))
+    return out
+
+
+def refine_ultra(gid, longest_mm=None, progress=None, auto=None, seed=None, engine=None, image=None):
+    """二次精修：這一筆的網格＋同一張去背圖 → 背景程式（UltraShape）重新長細節 → 簡化到列印面數 → 修補 → 報告 → 評分
+    → 細節圖 → 同一組的新一筆（refined_from，品質「超細」）。原本那筆不動。
+    把關（autoopt.ultra_guard）：輪廓掉太多、要最後手段修補、多出很多塊 → 新的那筆只當候選。
+    auto：自動優化傳進來的 meta.auto（新的一筆先當候選，最後由自動優化標最好的）。
+    第六輪：seed（None = 這筆的種子；「換個種子再精修」傳別的）、engine（None = "ultrashape"）、
+    image（給了 → 精修用這張圖代替 cutout.png，例如抹平彩繪的那張；存成新一筆的 cutout-refine.png，評分還是用 cutout.png）。
+    回傳 (預覽, 檔案, 說明, 新 id, verdict)。"""
+    job = _refine_begin(_refine_check(gid, longest_mm, seed, engine, image), auto)
+    prog = progress or (lambda *a, **k: None)
+    t0 = time.time()
+
+    def make(raw_ply):
+        stage(prog, 0.02, 1, "準備（原本的網格、去背圖）")
+        return _run_refiner(job["mesh"], job["cut"], raw_ply, job["settings"], job["seed"], prog, job["note"])
+    return _refine_finish(job, make, prog, t0)
 
 
 REFINE_TRIES = 2       # 精修跑掉時最多做幾次（第一次＋自動換種子重做）。實機（2026-12-22）同一個公仔 6 次裡有 2 次跑掉
@@ -2042,6 +2136,9 @@ def ultra_md_line(meta):
         bits.append("換了種子（%s）" % u.get("seed"))
     if u.get("retry_of"):
         bits.append("第一次跑掉，自動重做的")
+    if u.get("face"):
+        fc = u["face"]
+        bits.append("臉試了 %d 次，用的是第 %d 個（種子 %s）" % (fc["n"], fc["index"] + 1, fc["picked"]))
     if u.get("image") == "flattened":
         bits.append("用的是抹平臉上彩繪的照片")
     if u.get("lowered") == "oom":
@@ -2076,20 +2173,18 @@ def refine_cli(gid):
     return 0
 
 
-def ultra_current(gid, longest_mm, seed=None, engine=None, image=None, progress=gr.Progress()):
-    """單張分頁的「二次精修（超細）」（背景工作 ultra）。輸出跟 refine_current 一樣。
-    把關沒過 → 畫面留在原本那件（超細那件在作品庫當候選）。"""
+def _ultra_single(gid, title, missing, work):
+    """單張分頁上的二次精修類工作。把關沒過 → 畫面留在原本那件（新的那件在作品庫當候選）。"""
     if not gid:
-        raise gr.Error("先生成一個（或點一個候選）")
+        raise gr.Error(missing)
     t0 = time.time()
     try:
         with busy():
-            view, files, info, nid, verdict = refine_retry(gid, longest_mm, progress, seed=seed, engine=engine,
-                                                           image=image)
+            view, files, info, nid, verdict = work()
     except Exception as e:
-        note_fail(t0, "二次精修（超細）", e)
+        note_fail(t0, title, e)
         raise
-    _ultra_note(t0, nid)
+    _ultra_note(t0, nid, title)
     if verdict != "better":
         d, meta, _ = _detail(gid)
         if meta:
@@ -2097,30 +2192,544 @@ def ultra_current(gid, longest_mm, seed=None, engine=None, image=None, progress=
     return view, files, info, nid, _hide(), _hide(), _hide()
 
 
-def gallery_ultra(gid, mm, seed=None, engine=None, image=None, progress=gr.Progress()):
-    """作品庫的「二次精修（超細）」（背景工作 gultra）。回傳新的一筆的 id。"""
+def _ultra_gallery(gid, title, work):
+    """作品庫的二次精修類工作。回傳新的一筆的 id。"""
     if not gid:
         raise gr.Error("先點一個作品")
     t0 = time.time()
     try:
         with busy():
-            _v, _f, _i, nid, _verdict = refine_retry(gid, mm, progress, seed=seed, engine=engine, image=image)
+            _v, _f, _i, nid, _verdict = work()
     except Exception as e:
-        note_fail(t0, "二次精修（超細）", e)
+        note_fail(t0, title, e)
         raise
-    _ultra_note(t0, nid)
+    _ultra_note(t0, nid, title)
     return nid
 
 
-def _ultra_note(t0, nid):
-    """Telegram：照片用精修前後的比較圖。"""
+def ultra_current(gid, longest_mm, seed=None, engine=None, image=None, progress=gr.Progress()):
+    """單張分頁的「二次精修（超細）」（背景工作 ultra）。輸出跟 refine_current 一樣。
+    把關沒過 → 畫面留在原本那件（超細那件在作品庫當候選）。"""
+    return _ultra_single(gid, "二次精修（超細）", "先生成一個（或點一個候選）",
+                         lambda: refine_retry(gid, longest_mm, progress, seed=seed, engine=engine, image=image))
+
+
+def gallery_ultra(gid, mm, seed=None, engine=None, image=None, progress=gr.Progress()):
+    """作品庫的「二次精修（超細）」（背景工作 gultra）。回傳新的一筆的 id。"""
+    return _ultra_gallery(gid, "二次精修（超細）",
+                          lambda: refine_retry(gid, mm, progress, seed=seed, engine=engine, image=image))
+
+
+def _ultra_note(t0, nid, title="二次精修（超細）"):
+    """Telegram：照片用精修前後的比較圖；臉多試幾次的再多傳一張候選並排。"""
     d, meta, _ = _detail(nid)
     photos, line = None, None
     if meta:
         if meta["files"].get("compare"):
             photos = [os.path.join(d, meta["files"]["compare"])]
         line = (meta.get("ultra") or {}).get("why")
-    note_done(t0, "二次精修（超細）", [nid], photos=photos, line=line)
+    note_done(t0, title, [nid], photos=photos, line=line)
+    strip = face_strip_path(meta) if meta else None
+    if strip and NOTE.enabled and time.time() - t0 >= _min_secs() and P()["telegram"].get("photo", True):
+        NOTE.send("臉的候選（左到右 1、2、3；藍框是這一件，紅線是量到跑掉的）", photo=strip)
+
+
+# ───────────────────────── 第七輪：臉多試幾次 ─────────────────────────
+#
+# 臉在照片裡很小（大約 5 個圖片格、20 個體素），鼻子、嘴巴、瀏海是模型「想」出來的，每個種子都不一樣，有時還會壞掉。
+# 做法：同一個形狀取樣幾次（每次一個 latent 檔），只把頭解出來並排；預設拿第 1 個沒壞的做成完整的一件，
+# 其他的留 14 天，使用者想換就按「改用這個臉」（只解碼＋整理，不重算）。哪張臉好看由使用者決定（spec-round7 §1.5）。
+#
+# outputs/_face/<run>/  run.json、cand-<種子>.lat（latent）、cand-<種子>.jpg（頭的圖）、cand-<種子>-depth.npy
+
+def face_run_dir(run_id):
+    if not isinstance(run_id, str) or not store.ID_RE.match(run_id):
+        return None
+    return os.path.join(OUT_DIR, FACE_DIR, run_id)
+
+
+def face_run(run_id):
+    """讀 run.json；沒有 → None。"""
+    d = face_run_dir(run_id)
+    try:
+        with open(os.path.join(d, "run.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _face_save(run):
+    p = os.path.join(face_run_dir(run["id"]), "run.json")
+    with open(p + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(run, fh, ensure_ascii=False, indent=1)
+    os.replace(p + ".tmp", p)
+
+
+def _face_file(run, name):
+    """這次執行裡的檔案的完整路徑；沒有記、檔案不見了 → None。"""
+    p = os.path.join(face_run_dir(run["id"]), name) if name else None
+    return p if p and os.path.exists(p) else None
+
+
+def face_cleanup(out_dir, days=FACE_KEEP_DAYS, log=print):
+    """超過 days 天沒動過的執行：刪掉 latent 和深度圖；run.json 和小圖留著。作品庫不動。回傳清了幾個。"""
+    base = os.path.join(out_dir, FACE_DIR)
+    try:
+        names = [x for x in os.listdir(base) if store.ID_RE.match(x)]
+    except OSError:
+        return 0
+    limit, n = time.time() - float(days) * 86400, 0
+    for name in names:
+        d = os.path.join(base, name)
+        try:
+            p = os.path.join(d, "run.json")
+            if os.path.getmtime(p if os.path.exists(p) else d) > limit:
+                continue
+            gone = [f for f in os.listdir(d) if f.endswith((".lat", ".npy", ".ply", ".tmp"))]
+            for f in gone:
+                os.remove(os.path.join(d, f))
+            n += bool(gone)
+        except OSError as e:
+            log("臉的候選清不掉（%s）：%r" % (name, e))
+    if n:
+        log("臉多試幾次：清掉 %d 次執行的候選資料（超過 %g 天）" % (n, float(days)))
+    return n
+
+
+def _face_rgba(d):
+    try:
+        with Image.open(os.path.join(d, "cutout.png")) as im:
+            return im.convert("RGBA")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def face_of(meta, d=None):
+    """這筆（精修前的那件）照片上的臉：{"v", "by": "auto"｜"tap"｜"none", "box", "pct"}；不知道 → None。
+    FACE_DETECT_ON 開著才會自動找（第一次約 1 秒，結果記在 meta.face）。"""
+    if not meta:
+        return None
+    if meta.get("face"):
+        return meta["face"]
+    if not (FACE_DETECT_ON and REFINE_OK and can_ultra(meta, d)[0]):
+        return None
+    d = d or store.entry_dir(OUT_DIR, meta["id"])
+    rgba = _face_rgba(d)
+    box = facepick.detect(rgba) if rgba is not None else None
+    face = {"v": 1, "by": "auto" if box else "none", "box": list(box) if box else None,
+            "pct": round(facepick.box_pct(rgba, box), 1) if box else None}
+    store.update_meta(OUT_DIR, meta["id"], face=face)
+    return face
+
+
+def face_typical(n=5):
+    """臉多試幾次每一段花多久（秒）：最近 n 次的中位數，沒做過的那一段用 autoopt.GUESS。
+    回傳 {"sample", "prev", "decode", "post", "load", "runs": 做過幾次}。"""
+    import statistics
+    xs, runs = {"sample": [], "prev": [], "decode": [], "post": []}, set()
+    for m in store.list_entries(OUT_DIR):
+        u = m.get("ultra") or {}
+        fc = u.get("face")
+        if not fc:
+            continue
+        if len(xs["post"]) < n:
+            for k in ("decode", "post"):
+                if u.get("secs_" + k):
+                    xs[k].append(float(u["secs_" + k]))
+        if u.get("secs_sample") and fc.get("run") not in runs and len(runs) < n:     # 換臉做的那幾件沒有取樣
+            runs.add(fc.get("run"))
+            xs["sample"].append(float(u["secs_sample"]) / max(1, fc["n"]))
+            xs["prev"].append(float(u.get("secs_prev") or 0) / max(1, fc["n"]))
+    out = {k: statistics.median(v) if v else float(autoopt.GUESS["us_" + k]) for k, v in xs.items()}
+    out.update(load=float(autoopt.GUESS["load"]), runs=len(runs))
+    return out
+
+
+def face_secs(n, t=None):
+    """n 次大約幾秒（到一件完整的做好為止）。"""
+    t = t or face_typical()
+    return t["load"] + n * (t["sample"] + t["prev"]) + t["decode"] + t["post"]
+
+
+def pick_secs(t=None):
+    """「改用這個臉」大約幾秒：不用取樣。"""
+    t = t or face_typical()
+    return t["load"] + t["decode"] + t["post"]
+
+
+def _min(secs):
+    return max(1, int(round(secs / 60.0)))
+
+
+def _tries(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return FACE_TRIES_DEFAULT
+    return n if n in FACE_TRIES else FACE_TRIES_DEFAULT
+
+
+def face_plan_md(meta, n=FACE_TRIES_DEFAULT):
+    """勾了「臉多試幾次」下面那一段：會做什麼、多久、多少錢。"""
+    if not meta or not REFINE_OK or not can_ultra(meta)[0]:
+        return ""
+    n, t = _tries(n), face_typical()
+    secs = face_secs(n, t)
+    if FACE_AUTO_PICK:
+        first, end = "先用跟其他幾個最像的那一個（最不會是壞掉的）做成完整的一件", ""
+    else:
+        first, end = "先用第 1 個沒壞的做成完整的一件", "還沒辦法自動判斷哪張臉最好看，所以由你挑。"
+    return ("**臉多試幾次**：臉在照片裡很小，精修模型每次「想」出來的鼻子、嘴巴、瀏海都不一樣，偶爾還會壞掉。"
+            "這裡同一個形狀算 %d 次，先只把頭解出來並排給你看；%s，另外幾個留 %d 天，"
+            "不滿意按「改用這個臉」就好（約 %d 分鐘，不用重算）。約 %d 分鐘%s；只做一次約 %d 分鐘。%s%s"
+            % (n, first, FACE_KEEP_DAYS, _min(pick_secs(t)), _min(secs), _cost_md(secs), _min(ultra_typical()[0]),
+               "（時間是估的）" if t["runs"] < 2 else "", end))
+
+
+def _face_limit():
+    return float(score_cfg()["guard_drift"])
+
+
+def _face_drift(c):
+    """量到的：做成完整的之後那次優先，沒有就用粗的整體量的；都沒有 → None。"""
+    dr = c.get("drift_full") or c.get("drift")
+    return None if not dr else max(float(dr.get("new") or 0), float(dr.get("lost") or 0))
+
+
+def _face_ok(c):
+    dr = _face_drift(c)
+    return bool(c.get("lat")) and (dr is None or dr <= _face_limit())
+
+
+def pick_order(cands):
+    """拿哪幾個做成完整的：第一個 = 預設用的，後面的 = 前一個做完才發現跑掉時的替補。回傳 (編號的清單, "default"｜"auto")。"""
+    order = [i for i, c in enumerate(cands) if c.get("lat")]
+    if FACE_PREVIEW_GUARD and order:
+        good = [i for i in order if _face_ok(cands[i])]
+        order = good or [min(order, key=lambda i: _face_drift(cands[i]) or 0.0)]
+    if FACE_AUTO_PICK and sum(cands[i].get("consensus") is not None for i in order) >= 3:
+        order.sort(key=lambda i: (cands[i].get("consensus") is None, cands[i].get("consensus") or 0.0))
+        return order, "auto"
+    return order, "default"
+
+
+def pick_default(cands):
+    """預設用第幾個（0 開始）；一個都沒算出來 → None。"""
+    order = pick_order(cands)[0]
+    return order[0] if order else None
+
+
+def _face_show(prog, lo, span, text):
+    return lambda f, desc="": stage(prog, lo + span * float(f), 3, "%s%s" % (text, ("・" + desc) if desc else ""))
+
+
+def _face_preview(run, c, mesh, settings, prog, show):
+    """一個候選先解兩塊：頭（格子跟完整的一樣細 → 並排的圖、深度圖）、粗的整體（量有沒有跑掉）。回傳深度圖或 None。
+    解不出來只是少那一張圖／那個數字，候選還是可以用。"""
+    rd, face, depth = face_run_dir(run["id"]), run["face"], None
+    base = "cand-%d" % c["seed"]
+    ply = os.path.join(rd, base + ".ply")
+
+    def dec(octree, **kw):
+        try:
+            r = _call_refiner("decode", prog, settings, ladder=False, over={"octree": octree}, show=show,
+                              latents=os.path.join(rd, c["lat"]), out=ply, **kw)[0]
+            return None if r.get("empty") else facepick.decoded(ply, kw.get("bounds", 1.0), octree, mesh)
+        finally:
+            if os.path.exists(ply):
+                os.remove(ply)
+    try:
+        bounds, octree = facepick.head_bounds(mesh, face)
+        head = dec(octree, bounds=bounds)
+        if head is not None:
+            im, depth = facepick.tiles(head, face)
+            im.save(os.path.join(rd, base + ".jpg"), "JPEG", quality=90)
+            c["tile"] = base + ".jpg"
+            np.save(os.path.join(rd, base + "-depth.npy"), depth.astype(np.float32))
+    except Exception as e:   # noqa: BLE001
+        log("臉的候選（種子 %d）頭解不出來：%r" % (c["seed"], e))
+    try:
+        whole = dec(PREVIEW_OCTREE)
+        if whole is not None:
+            c["drift"] = scoring.drift(mesh, whole)
+    except Exception as e:   # noqa: BLE001
+        log("臉的候選（種子 %d）量不到有沒有跑掉：%r" % (c["seed"], e))
+    return depth
+
+
+def _face_sample(run, mesh, job, prog):
+    """取樣 N 次（每次一個種子），每次都先解出頭和粗的整體。寫進 run.json。一個都沒做出來 → 丟第一個錯誤。"""
+    rd, n = face_run_dir(run["id"]), len(run["seeds"])
+    settings, first_err, depths = job["settings"], None, []
+    over = {} if FACE_STEPS is None else {"steps": int(FACE_STEPS)}
+    more = {} if FACE_GUIDANCE is None else {"guidance": float(FACE_GUIDANCE)}
+    if HEAD_FINE_ON:
+        more.update(head=facepick.head_sphere(mesh, run["face"]), head_fine=True)
+    for k, seed in enumerate(run["seeds"]):
+        lo, span = 0.05 + 0.70 * k / n, 0.70 / n
+        text = "第 %d／%d 個臉" % (k + 1, n)
+        c = {"seed": seed, "lat": None, "tile": None, "drift": None, "consensus": None, "secs_sample": None,
+             "secs_prev": None, "voxels": None, "voxels_sha": None, "vram_peak_gb": None, "error": None}
+        run["cands"].append(c)
+        depths.append(None)
+        stage(prog, lo, 3, text + "：計算中")
+        name = "cand-%d.lat" % seed
+        try:
+            r, used, lowered, st = _call_refiner(
+                "sample", prog, settings, job["note"], ladder=k == 0, over=over,
+                show=_face_show(prog, lo, span * 0.9, text), image=job["cut"], mesh=job["mesh"], seed=int(seed),
+                latents=os.path.join(rd, name), **more)
+            if k == 0:                                    # 第一個不夠就整批都用省記憶體的，才能互相比
+                run["settings"], run["lowered"] = used, lowered
+                if lowered == "oom":
+                    settings = dict(REFINE_REDUCED)
+            c.update(lat=name, secs_sample=st["generate"], **{x: r.get(x) for x in ("voxels", "voxels_sha",
+                                                                                    "vram_peak_gb")})
+            t1 = time.time()
+            depths[-1] = _face_preview(run, c, mesh, settings, prog, _face_show(prog, lo + span * 0.9, span * 0.1,
+                                                                                text + "：先看頭"))
+            c["secs_prev"] = round(time.time() - t1, 1)
+        except Exception as e:   # noqa: BLE001 — 一個候選失敗不影響其他的
+            log("臉多試幾次：種子 %d 失敗：%r" % (seed, e))
+            c["error"] = job_error_text(_refine_error(e))[:200]
+            first_err = first_err or e
+            if k == 0 and isinstance(e, gpu.WorkerError) and e.oom:
+                _face_save(run)
+                break                                      # 省記憶體的設定也不夠：再試別的種子也一樣
+        _face_save(run)
+    if not any(c.get("lat") for c in run["cands"]):
+        err = _refine_error(first_err)
+        if err is first_err:
+            raise err
+        raise err from first_err
+    have = [i for i, d in enumerate(depths) if d is not None]
+    for i, v in zip(have, facepick.consensus([depths[i] for i in have])):
+        run["cands"][i]["consensus"] = round(float(v), 4)
+    _face_save(run)
+
+
+def _face_strip(run, index, out):
+    cs = run["cands"]
+    return facepick.strip([_face_file(run, c.get("tile")) for c in cs], index, out,
+                          bad=[i for i, c in enumerate(cs) if _face_drift(c) is not None and not _face_ok(c)])
+
+
+def _face_make(run, index, by, longest_mm, prog, t0, kept="原本那件"):
+    """第 index 個候選 → 完整的一件（只解碼，不取樣）→ 平常的整理、把關。回傳跟 refine_ultra 一樣。"""
+    c = run["cands"][index]
+    image = _face_file(run, run.get("refine_input"))
+    job = _refine_check(run["from"], longest_mm, c["seed"], None, image)
+    job["settings"] = dict(run.get("settings") or job["settings"])
+    _refine_begin(job)
+    mark = {}
+
+    def make(raw_ply):
+        stage(prog, 0.76, 3, "第 %d 個臉：解出完整的形狀" % (index + 1))
+        st = {k: v for k, v in job["settings"].items() if k in REFINE_DEFAULT}
+        r, used, lowered, stages = _call_refiner(
+            "decode", prog, st, job["note"], show=_face_show(prog, 0.76, 0.02, "第 %d 個臉：解出完整的形狀" % (index + 1)),
+            latents=os.path.join(face_run_dir(run["id"]), c["lat"]), out=raw_ply)
+        mark["decoded"] = time.time()
+        peaks = [x for x in [r.get("vram_peak_gb")] + [q.get("vram_peak_gb") for q in run["cands"]] if x]
+        r = dict(r, vram_peak_gb=max(peaks) if peaks else None, voxels=c.get("voxels"), voxels_sha=c.get("voxels_sha"))
+        decode = stages.pop("generate", 0)
+        mark["decode"] = decode
+        if by != "user":
+            stages["sample"] = round(sum(q.get("secs_sample") or 0 for q in run["cands"]), 1)
+        stages["decode"] = decode
+        return r, dict(job["settings"], octree=used["octree"], chunk=used["chunk"]), \
+            "oom" if "oom" in (lowered, run.get("lowered")) else lowered, stages
+
+    def before(nmeta):
+        f = run["face"]
+        nmeta["face"] = {"centre_n": f["centre_n"], "radius_n": f["radius_n"], "by": f.get("by"), "run": run["id"]}
+
+    def after(nmeta, nd):
+        u = nmeta["ultra"]
+        c["drift_full"] = u.get("drift")
+        u["face"] = {"run": run["id"], "n": len(run["cands"]), "picked": c["seed"], "index": index, "by": by,
+                     "cands": [{"seed": q["seed"], "drift": q.get("drift_full") or q.get("drift"),
+                                "consensus": q.get("consensus"), "ok": _face_ok(q), "error": q.get("error")}
+                               for q in run["cands"]]}
+        u["secs_decode"] = round(mark["decode"], 1)
+        u["secs_post"] = round(time.time() - mark["decoded"], 1)
+        if by != "user":
+            u["secs_sample"] = round(sum(q.get("secs_sample") or 0 for q in run["cands"]), 1)
+            u["secs_prev"] = round(sum(q.get("secs_prev") or 0 for q in run["cands"]), 1)
+        try:
+            _face_strip(run, index, os.path.join(nd, FACE_CANDS))
+            nmeta["files"]["face_cands"] = FACE_CANDS
+        except Exception as e:   # noqa: BLE001 — 並排圖失敗不影響成品
+            log("臉的候選並排圖失敗：%r" % e)
+    out = _refine_finish(job, make, prog, t0, before, after, kept=kept)
+    run["results"][str(c["seed"])] = out[3]
+    _face_save(run)
+    store.update_meta(OUT_DIR, run["from"], face_run=run["id"])
+    return out
+
+
+def refine_faces(gid, longest_mm=None, progress=None, tries=None, box=None, seed=None, image=None):
+    """臉多試幾次：同一個形狀取樣 tries 次、只解出頭並排，先用一個做成完整的一件，其他的留著可以換（face_pick）。
+    box：照片上臉的框 (x, y, w, h)；None = 這筆記著的。seed：第一個種子（None = 這筆的）。
+    做出來那件量到跑掉（把關）→ 自動換下一個候選（不重新取樣），最多 FACE_FALLBACKS 次。
+    臉對不到模型上 → 照一般的二次精修做。回傳跟 refine_ultra 一樣的 (預覽, 檔案, 說明, 新 id, verdict)。"""
+    job = _refine_check(gid, longest_mm, seed, None, image)
+    prog = progress or (lambda *a, **k: None)
+    known = job["meta"].get("face") or {}
+    by = "auto" if known.get("by") == "auto" and (box is None or list(box) == list(known.get("box") or [])) else "tap"
+    box = box or known.get("box")
+    if not box:
+        raise gr.Error(FACE_NO_BOX)
+    n, t0 = _tries(tries), time.time()
+    stage(prog, 0.02, 1, "找臉在模型上的位置")
+    mesh = load_glb(job["mesh"])
+    try:
+        face = facepick.locate(mesh, _face_rgba(job["d"]), (job["meta"].get("score") or {}).get("view"), box)
+    except Exception as e:   # noqa: BLE001 — 找不到就照平常做，不要整個失敗
+        log("臉的位置算不出來：%r" % e)
+        face = None
+    if face is None:
+        log("臉多試幾次：%s 的臉對不到模型上（框 %s）→ 照一般的二次精修做" % (gid, list(box)))
+        out = refine_retry(gid, longest_mm, progress, seed=seed, image=image)
+        return out[:2] + (out[2] + "\n\n" + FACE_NOT_FOUND,) + out[3:]
+    log("臉多試幾次：%s 的臉在 %s、半徑 %.3f（%.0f 秒）" % (gid, [round(x, 3) for x in face["centre"]], face["radius"],
+                                                   time.time() - t0))
+    os.makedirs(os.path.join(OUT_DIR, FACE_DIR), exist_ok=True)
+    rid, rd = store.new_id(os.path.join(OUT_DIR, FACE_DIR))
+    run = {"v": 1, "id": rid, "from": gid, "created": time.time(), "face": dict(face, by=by, box=[int(x) for x in box]),
+           "settings": dict(job["settings"]), "lowered": None, "image": "flattened" if image else "cutout",
+           "refine_input": None, "seeds": [(job["seed"] + k) % 2**31 for k in range(n)], "cands": [], "results": {}}
+    if image:
+        run["refine_input"] = "cutout-refine.png"
+        shutil.copy(image, os.path.join(rd, run["refine_input"]))
+    _face_save(run)
+    _face_sample(run, mesh, job, prog)
+    order, how = pick_order(run["cands"])
+    out, first = None, None
+    for j, i in enumerate(order[:1 + FACE_FALLBACKS]):
+        try:
+            new = _face_make(run, i, how if j == 0 else "fallback", longest_mm, prog, t0)
+        except Exception as e:   # noqa: BLE001
+            if out is None:
+                raise
+            log("換另一個臉失敗，留前一個：%r" % e)
+            break
+        if out is not None:
+            new = new[:2] + (new[2] + "\n\n第 %d 個臉做成完整的之後量到跑掉了，自動改用第 %d 個；第 %d 個在作品庫當候選。"
+                             % (first + 1, i + 1, first + 1),) + new[3:]
+        out, first = new, i
+        if new[4] == "better" or not _drifted(_detail(new[3])[1]):
+            break
+        log("臉多試幾次：第 %d 個做成完整的之後量到跑掉" % (i + 1))
+    info = out[2] + "\n\n臉試了 %d 次，這一件用的是第 %d 個。下面是 %d 個臉並排；想換就選一個按「改用這個臉」。" % (
+        n, first + 1, n)
+    lost = [str(i + 1) for i in range(n) if i >= len(run["cands"]) or not run["cands"][i].get("lat")]
+    if lost:
+        info += "（第 %s 個沒算出來。）" % "、".join(lost)
+    return out[:2] + (info,) + out[3:]
+
+
+def _face_holder(meta):
+    """哪一件帶著候選：這件就是臉多試幾次的結果 → 自己；這件最近一次臉多試幾次沒過把關（畫面留在這件）→ 那一次的結果。
+    沒有 → None。"""
+    if not meta:
+        return None
+    if (meta.get("ultra") or {}).get("face"):
+        return meta
+    last = meta.get("ultra_last") or {}
+    if last.get("verdict") == "worse" and meta.get("face_run"):
+        m = _detail(last.get("gid"))[1] if last.get("gid") else None
+        if m and ((m.get("ultra") or {}).get("face") or {}).get("run") == meta["face_run"]:
+            return m
+    return None
+
+
+def face_pick(gid, index, longest_mm=None, progress=None):
+    """「改用這個臉」：那一次留著的候選 → 完整的一件（不重新取樣）。已經做過 → 直接回那一件。index 從 0 開始。
+    回傳跟 refine_ultra 一樣。"""
+    holder = _face_holder(_detail(gid)[1] if gid else None)
+    if holder is None:
+        raise gr.Error("這件沒有臉的候選可以換")
+    run = face_run(holder["ultra"]["face"]["run"])
+    index = int(index)
+    if run is None or not 0 <= index < len(run["cands"]):
+        raise gr.Error(FACE_GONE)
+    c = run["cands"][index]
+    done = run["results"].get(str(c["seed"]))
+    d, meta, _ = _detail(done) if done else (None, None, None)
+    if meta:
+        return (entry_view(d, meta), entry_files(d, meta),
+                result_md(meta) + "\n\n這個臉已經做成完整的一件了（`%s`），直接顯示它。" % done, done,
+                (meta.get("ultra") or {}).get("verdict") or "better")
+    if not _face_file(run, c.get("lat")):
+        raise gr.Error(FACE_GONE)
+    if not _detail(run["from"])[1]:
+        raise gr.Error("精修前的那一筆已經刪掉了，不能再換臉")
+    return _face_make(run, index, "user", longest_mm, progress or (lambda *a, **k: None), time.time(), kept="目前這件")
+
+
+def face_choices(meta):
+    """「改用哪一個」的選項：還留著資料、還沒做成完整一件的候選。回傳 (選項, 執行, 帶候選的那件)。"""
+    holder = _face_holder(meta)
+    if holder is None:
+        return [], None, None
+    run = face_run(holder["ultra"]["face"]["run"])
+    out = []
+    for i, c in enumerate((run or {}).get("cands") or []):
+        if holder is meta and i == holder["ultra"]["face"]["index"]:
+            continue
+        made = run["results"].get(str(c["seed"]))
+        if not (made and _detail(made)[1]) and not _face_file(run, c.get("lat")):
+            continue
+        bits = ["種子 %d" % c["seed"]]
+        if _face_drift(c) is not None and not _face_ok(c):
+            bits.append("量到跑掉")
+        if made and _detail(made)[1]:
+            bits.append("已經做過")
+        out.append(("第 %d 個（%s）" % (i + 1, "，".join(bits)), i))
+    return out, run, holder
+
+
+def face_strip_path(holder):
+    if not holder or not holder["files"].get("face_cands"):
+        return None
+    p = os.path.join(store.entry_dir(OUT_DIR, holder["id"]) or "", holder["files"]["face_cands"])
+    return p if os.path.exists(p) else None
+
+
+def pick_plan_md(choices, run):
+    if not choices:
+        return "候選已經清掉了（只留 %d 天）。" % FACE_KEEP_DAYS
+    secs = pick_secs()
+    try:
+        from datetime import datetime
+        t = os.path.getmtime(os.path.join(face_run_dir(run["id"]), "run.json")) + FACE_KEEP_DAYS * 86400
+        until = "候選留到 %s。" % datetime.fromtimestamp(t, store.TPE).strftime("%Y-%m-%d")
+    except OSError:
+        until = ""
+    return ("約 %d 分鐘%s（估的），不用重算，只是把那一次的結果完整解出來、整理成可以列印的。這一件會留著。%s"
+            % (_min(secs), _cost_md(secs), until))
+
+
+def uface_current(gid, longest_mm, tries=None, box=None, seed=None, image=None, progress=gr.Progress()):
+    """單張分頁的「臉多試幾次」（背景工作 uface）。輸出跟 ultra_current 一樣。"""
+    return _ultra_single(gid, "二次精修（臉試 %d 次）" % _tries(tries), "先生成一個（或點一個候選）",
+                         lambda: refine_faces(gid, longest_mm, progress, tries, box, seed, image))
+
+
+def gallery_uface(gid, mm, tries=None, box=None, seed=None, image=None, progress=gr.Progress()):
+    return _ultra_gallery(gid, "二次精修（臉試 %d 次）" % _tries(tries),
+                          lambda: refine_faces(gid, mm, progress, tries, box, seed, image))
+
+
+def upick_current(gid, index, longest_mm, progress=gr.Progress()):
+    """單張分頁的「改用這個臉」（背景工作 upick）。"""
+    return _ultra_single(gid, "改用第 %d 個臉" % (int(index) + 1), "先點一個作品",
+                         lambda: face_pick(gid, index, longest_mm, progress))
+
+
+def gallery_upick(gid, index, mm, progress=gr.Progress()):
+    return _ultra_gallery(gid, "改用第 %d 個臉" % (int(index) + 1), lambda: face_pick(gid, index, mm, progress))
 
 
 # ───────────────────────── 第六輪：臉部修平、換個種子再精修、抹平彩繪 ─────────────────────────
@@ -2420,7 +3029,11 @@ def _reroll_check(gid):
     if not ok:
         raise gr.Error(why)
     pr = meta.get("params") or {}
-    seed = (int(pr.get("seed", 0) or 0) + 1) % 2**31
+    seed = int(pr.get("seed", 0) or 0)
+    fc = (meta.get("ultra") or {}).get("face")
+    if fc:                                             # 臉多試幾次的那幾個種子已經算過了（同一個種子 = 同一個結果）
+        seed = (seed + fc["n"] - 1 - fc["index"]) % 2**31
+    seed = (seed + 1) % 2**31
     engine = pr.get("refiner") or "ultrashape"
     img = None
     if (meta.get("ultra") or {}).get("image") == "flattened":       # 上次用抹平的照片 → 這次也用同一張
@@ -3397,6 +4010,8 @@ JOB_KINDS = {
     "auto_extend": ("auto_extend_job", "single"),
     "ultra": ("ultra_current", "single"), "gultra": ("gallery_ultra", "gallery"),     # 二次精修（超細）
     "facefix": ("facefix_current", "single"), "gfacefix": ("gallery_facefix", "gallery"),   # 第六輪：臉部修平
+    "uface": ("uface_current", "single"), "guface": ("gallery_uface", "gallery"),           # 第七輪：臉多試幾次
+    "upick": ("upick_current", "single"), "gupick": ("gallery_upick", "gallery"),           # 第七輪：改用這個臉
 }
 TAB_SLOTS = {"single": ("single",), "multi": ("multi",), "text": ("t2i", "t3d"), "gallery": ("gallery",)}
 TAB_ZH = {"single": "單張圖片", "multi": "多張圖片", "t2i": "文字轉 3D", "t3d": "文字轉 3D", "gallery": "作品庫"}
@@ -3586,20 +4201,159 @@ def _flat_files(gid, flat, flat_tap, flat_pct):
     return {"image": flatten_image_file(gid, flat_tap, flat_pct or 12)}
 
 
-def submit_ultra(gid, longest_mm, b_state=None, flat=False, flat_tap=None, flat_pct=None):
-    """單張分頁的「二次精修（超細）」：排一個工作就回來（約 7 分鐘，可以離開網頁）。"""
+def _face_args(gid, meta, box, n, pct=None):
+    """勾了「臉多試幾次」→ 工作的參數；使用者自己點（或改過大小）的框記在這筆的 meta.face，下次打開就在。"""
+    if not box:
+        raise gr.Error(FACE_NO_BOX)
+    box = [int(round(float(x))) for x in list(box)[:4]]
+    if list((meta.get("face") or {}).get("box") or []) != box:
+        store.update_meta(OUT_DIR, gid, face={"v": 1, "by": "tap", "box": box, "pct": _face_pct(pct)})
+    return {"tries": _tries(n), "box": box}
+
+
+def submit_ultra(gid, longest_mm, b_state=None, flat=False, flat_tap=None, flat_pct=None, face=False, face_box=None,
+                 face_n=None, face_pct=None):
+    """單張分頁的「二次精修（超細）」：排一個工作就回來（約 7 分鐘，可以離開網頁）。
+    face：勾了「臉多試幾次」→ 換成工作 uface；沒勾 → 跟以前完全一樣。"""
     meta = _ultra_check(gid)
+    if face:
+        args = dict({"gid": gid, "longest_mm": longest_mm}, **_face_args(gid, meta, face_box, face_n, face_pct))
+        return _accepted("uface", "二次精修（臉試 %d 次）・%s 種子 %s" % (
+            args["tries"], meta.get("model_label", ""), (meta.get("params") or {}).get("seed", "?")), args,
+            files=_flat_files(gid, flat, flat_tap, flat_pct),
+            extra={"ctx": b_state if isinstance(b_state, dict) else None})
     title = "二次精修（超細）・%s 種子 %s" % (meta.get("model_label", ""), (meta.get("params") or {}).get("seed", "?"))
     files = _flat_files(gid, flat, flat_tap, flat_pct)
     return _accepted("ultra", title + ("（先抹平彩繪）" if files else ""), {"gid": gid, "longest_mm": longest_mm},
                      files=files, extra={"ctx": b_state if isinstance(b_state, dict) else None})
 
 
-def submit_gultra(gid, mm, flat=False, flat_tap=None, flat_pct=None):
+def submit_gultra(gid, mm, flat=False, flat_tap=None, flat_pct=None, face=False, face_box=None, face_n=None,
+                  face_pct=None):
     meta = _ultra_check(gid)
+    if face:
+        args = dict({"gid": gid, "mm": mm}, **_face_args(gid, meta, face_box, face_n, face_pct))
+        return _accepted("guface", "二次精修（臉試 %d 次）・%s（%s）" % (args["tries"], meta.get("model_label", ""), gid),
+                         args, files=_flat_files(gid, flat, flat_tap, flat_pct))
     files = _flat_files(gid, flat, flat_tap, flat_pct)
     return _accepted("gultra", "二次精修（超細）・%s（%s）%s" % (meta.get("model_label", ""), gid, "（先抹平彩繪）" if files else ""),
                      {"gid": gid, "mm": mm}, files=files)
+
+
+def _upick_check(gid, index):
+    """「改用這個臉」按下去先檢查（不用等排到才說）。回傳 (候選的種子, 作品的 meta)。"""
+    meta = _detail(gid)[1] if gid else None
+    if not meta:
+        raise gr.Error("先點一個作品")
+    if not REFINE_OK:
+        raise gr.Error("二次精修（超細）這台沒有裝：在電腦重跑 start.ps1")
+    choices, run, holder = face_choices(meta)
+    if holder is None:
+        raise gr.Error("這件沒有臉的候選可以換")
+    if index is None:
+        raise gr.Error("先選要改用哪一個")
+    if int(index) not in [i for _l, i in choices]:
+        raise gr.Error(FACE_GONE)
+    return run["cands"][int(index)]["seed"], meta
+
+
+def submit_upick(gid, index, longest_mm, b_state=None):
+    """單張分頁的「改用這個臉，做成完整的一件」（背景工作 upick；不重新取樣）。"""
+    seed, meta = _upick_check(gid, index)
+    return _accepted("upick", "改用第 %d 個臉・%s 種子 %s" % (int(index) + 1, meta.get("model_label", ""), seed),
+                     {"gid": gid, "index": int(index), "longest_mm": longest_mm},
+                     extra={"ctx": b_state if isinstance(b_state, dict) else None})
+
+
+def submit_gupick(gid, index, mm):
+    seed, meta = _upick_check(gid, index)
+    return _accepted("gupick", "改用第 %d 個臉・%s 種子 %s（%s）" % (int(index) + 1, meta.get("model_label", ""), seed, gid),
+                     {"gid": gid, "index": int(index), "mm": mm})
+
+
+# ── 臉多試幾次：照片上的框 ──
+
+FACE_PHOTO = 900         # 照片畫框的那張圖，長邊最多幾 px
+
+
+def _face_pct(pct):
+    lo, hi, dflt = FACE_PCT
+    try:
+        return float(min(hi, max(lo, float(pct))))
+    except (TypeError, ValueError):
+        return float(dflt)
+
+
+def face_photo(rgba, box=None):
+    """去背圖貼在灰底上（白衣服也看得出邊）、畫上紅框；太大就縮小。"""
+    k = min(1.0, FACE_PHOTO / float(max(rgba.size)))
+    im = Image.new("RGBA", rgba.size, (206, 208, 212, 255))
+    im.alpha_composite(rgba)
+    im = im.convert("RGB")
+    if k < 1:
+        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+    if box:
+        x, y, w, h = [float(t) * k for t in box]
+        ImageDraw.Draw(im).rectangle([x, y, x + w, y + h], outline=(225, 40, 40), width=max(3, im.width // 200))
+    return im
+
+
+def _face_src(gid):
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    return meta, (_face_rgba(d) if meta else None)
+
+
+def _face_hint(face):
+    if (face or {}).get("box"):
+        return "紅框裡是臉的話，就按上面的「二次精修（超細）」；不對就點一下臉的中間。"
+    if (face or {}).get("by") == "none":
+        return "這張照片沒有自動找到臉。請在照片上點一下臉的中間。"
+    return "請在照片上點一下臉的中間。"
+
+
+def face_open(gid, on, n=FACE_TRIES_DEFAULT):
+    """勾／取消「臉多試幾次」。輸出：那一區、照片、框、框的大小、提示、計畫。"""
+    if not on or not gid:
+        return _hide(), gr.update(value=None), None, gr.update(), "", ""
+    meta, rgba = _face_src(gid)
+    if rgba is None:
+        return gr.update(visible=True), gr.update(value=None), None, gr.update(), "這筆沒有存去背圖", ""
+    face = face_of(meta) or {}
+    box = face.get("box")
+    return (gr.update(visible=True), gr.update(value=face_photo(rgba, box)), box,
+            gr.update(value=int(round(_face_pct(face.get("pct"))))), _face_hint(face), face_plan_md(meta, n))
+
+
+def face_place(gid, xy, pct, box=None):
+    """在畫框那張圖上點了 xy（那張圖的像素）→ (圖, 框, 提示)。點到背景 → 框不變。"""
+    _meta, rgba = _face_src(gid)
+    if rgba is None:
+        return gr.update(), box, "這筆沒有存去背圖"
+    k = min(1.0, FACE_PHOTO / float(max(rgba.size)))
+    new = facepick.box_from_tap(rgba, float(xy[0]) / k, float(xy[1]) / k, _face_pct(pct)) if xy else None
+    if new is None:
+        return gr.update(value=face_photo(rgba, box)), box, FACE_MISS
+    return gr.update(value=face_photo(rgba, new)), list(new), _face_hint({"box": new})
+
+
+def face_tap(gid, pct, box, evt: gr.SelectData):
+    xy = list(evt.index)[:2] if evt is not None and evt.index is not None else None
+    return face_place(gid, xy, pct, box)
+
+
+def face_resize(gid, box, pct):
+    """滑桿放開：框的中心不動，大小換掉。輸出：圖、框。"""
+    _meta, rgba = _face_src(gid)
+    if rgba is None or not box:
+        return gr.update(), box
+    x, y, w, h = [float(t) for t in box]
+    side = max(8.0, facepick._subject(np.asarray(rgba)[..., 3]) * _face_pct(pct) / 100.0)
+    new = [int(round(t)) for t in (x + (w - side) / 2, y + (h - side) / 2, side, side)]
+    return gr.update(value=face_photo(rgba, new)), new
+
+
+def face_plan(gid, n):
+    return face_plan_md(_detail(gid)[1] if gid else None, n)
 
 
 def submit_multi(front, left, back, right, faces, longest_mm, steps, guidance, octree, seed, random_seed,
@@ -3956,12 +4710,14 @@ def render_gallery(_sig, model, fav_only, limit, selidx, seen):
     if not fresh or job["status"] != "done":
         return tuple(gallery_refresh(model, fav_only, limit, selidx)) + (new_seen,)
     p = job_payload(job)
-    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix"):
-        nid = (job.get("entries") or [None])[0]
+    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix", "guface", "gupick"):
+        # 工作回傳的那一件（跑掉自動重做的話，entries 的第一個是沒過的那件）；沒有就第一個
+        nid = p if isinstance(p, str) else (job.get("entries") or [None])[0]
         ids = gallery_list(model, fav_only, limit)[1]
         pos = ids.index(nid) if nid in ids else 0      # 新的一筆通常是第一個（同一秒建的就不一定）
         done = {"gredecode": "再細一級做好了", "gultra": "二次精修（超細）做好了",
-                "gfacefix": "臉部修平做好了"}.get(job["kind"], "用精細模式重做好了")
+                "gfacefix": "臉部修平做好了", "guface": "二次精修（臉多試幾次）做好了",
+                "gupick": "換了臉的那一件做好了"}.get(job["kind"], "用精細模式重做好了")
         out = list(gallery_refresh(model, fav_only, limit, pos, note="\n\n（%s，這是新的一筆）" % done))
         out[0] = gr.update(value=out[0], selected_index=pos)
         return tuple(out) + (new_seen,)
@@ -4660,6 +5416,60 @@ def gallery_foot():
             "先在電腦跑 `fetch.ps1` 下載。\n%s\n" % (OUT_DIR, rate))
 
 
+def round7_block(pre):
+    """第七輪的控制項（單張分頁、作品庫各一份）：臉多試幾次（勾選、照片上的框、試幾次、計畫）、候選並排、改用這個臉。"""
+    w = {}
+    w["face_cb"] = gr.Checkbox(value=False, visible=False, elem_id=pre + "face-cb",
+                               label="臉多試幾次（公仔、人像用；時間大約兩倍）")
+    with gr.Column(visible=False) as w["face_col"]:
+        # 標題放在圖的上面：手機上 Image 的 label 會蓋住圖的最上面，剛好是頭
+        gr.Markdown("**照片：紅框是臉。不對的話點一下臉的中間**")
+        w["face_img"] = gr.Image(show_label=False, interactive=False, height=360, elem_id=pre + "face-img",
+                                 show_download_button=False, show_fullscreen_button=False)
+        w["face_hint"] = gr.Markdown(elem_classes="plan", elem_id=pre + "face-hint")
+        lo, hi, dflt = FACE_PCT
+        w["face_pct"] = gr.Slider(lo, hi, value=dflt, step=1, label="框的大小（%，照片裡主體的長邊）",
+                                  elem_id=pre + "face-pct")
+        w["face_n"] = gr.Radio([("%d 次" % k, k) for k in FACE_TRIES], value=FACE_TRIES_DEFAULT, label="試幾次",
+                               elem_id=pre + "face-n")
+        w["face_md"] = gr.Markdown(elem_classes="plan", elem_id=pre + "face-md")
+    w["face_box"] = gr.State(None)
+    w["strip_md"] = gr.Markdown(visible=False, elem_id=pre + "strip-md")
+    w["face_strip"] = gr.Image(show_label=False, interactive=False, visible=False, elem_id=pre + "face-strip",
+                               show_download_button=False, show_fullscreen_button=False)
+    w["pick_n"] = gr.Radio([], label="改用哪一個", visible=False, elem_id=pre + "pick-n")
+    w["pick_btn"] = gr.Button("改用這個臉，做成完整的一件", size="sm", visible=False, elem_id=pre + "pick-btn")
+    w["pick_md"] = gr.Markdown(visible=False, elem_classes="plan", elem_id=pre + "pick-md")
+    return w
+
+
+def round7_outputs(w):
+    """entry_extras 第 16 個以後的輸出（順序要跟 face_extras 一樣）。"""
+    return [w[k] for k in ("face_cb", "face_col", "face_img", "face_box", "face_pct", "face_hint", "face_md",
+                           "face_strip", "pick_n", "pick_btn", "pick_md", "strip_md")]
+
+
+def round7_wire(w, gid, mm, tick_out, sub, ctx=None):
+    # input（不是 change）：只有使用者自己勾才動；程式預先勾好的時候 entry_extras 已經把框畫好了
+    w["face_cb"].input(face_open, [gid, w["face_cb"], w["face_n"]],
+                       [w["face_col"], w["face_img"], w["face_box"], w["face_pct"], w["face_hint"], w["face_md"]],
+                       show_progress="hidden")
+    w["face_img"].select(face_tap, [gid, w["face_pct"], w["face_box"]], [w["face_img"], w["face_box"], w["face_hint"]],
+                         concurrency_id="cpu", show_progress="hidden")
+    w["face_pct"].release(face_resize, [gid, w["face_box"], w["face_pct"]], [w["face_img"], w["face_box"]],
+                          concurrency_id="cpu", show_progress="hidden")
+    w["face_n"].input(face_plan, [gid, w["face_n"]], w["face_md"], show_progress="hidden")
+    if ctx is not None:
+        w["pick_btn"].click(submit_upick, [gid, w["pick_n"], mm, ctx], tick_out, **sub)
+    else:
+        w["pick_btn"].click(submit_gupick, [gid, w["pick_n"], mm], tick_out, **sub)
+
+
+def round7_submit(w):
+    """「二次精修（超細）」按鈕多傳的東西（submit_ultra／submit_gultra 最後四個參數）。"""
+    return [w["face_cb"], w["face_box"], w["face_n"], w["face_pct"]]
+
+
 def round6_block(pre):
     """第六輪的控制項（單張分頁、作品庫各一份；pre = elem_id 前綴）：換個種子再精修、抹平彩繪（FLATTEN_PAINT_ON 才看得到）、
     臉部修平（收合的一格）、修平的結果和前後比較圖。回傳 dict。"""
@@ -5069,6 +5879,7 @@ def build_ui():
                         finer_btn = gr.Button("再細一級（同一個形狀）", size="sm", visible=False, elem_id="finer-btn")
                         ultra_btn = gr.Button("二次精修（超細）", size="sm", visible=False, elem_id="ultra-btn")
                         ultra_md = gr.Markdown(visible=False, elem_classes="plan", elem_id="ultra-md")
+                        r7 = round7_block("")
                         ultra_cmp = gr.Image(label="二次精修前後（左：原本，右：超細；放大頭部那一半）", interactive=False,
                                              visible=False, elem_id="ultra-cmp")
                         r6 = round6_block("")
@@ -5236,6 +6047,7 @@ def build_ui():
                         g_finer = gr.Button("再細一級（同一個形狀）", size="sm", visible=False, elem_id="g-finer")
                         g_ultra = gr.Button("二次精修（超細）", size="sm", visible=False, elem_id="g-ultra")
                     g_ultra_md = gr.Markdown(visible=False, elem_classes="plan", elem_id="g-ultra-md")
+                    g_r7 = round7_block("g-")
                     g_ultra_cmp = gr.Image(label="二次精修前後（左：原本，右：超細；放大頭部那一半）", interactive=False,
                                            visible=False, elem_id="g-ultra-cmp")
                     g_r6 = round6_block("g-")
@@ -5317,14 +6129,18 @@ def build_ui():
         g_refine.click(submit_grefine, [g_sel, g_mm], tick_out, **sub)
         g_finer.click(submit_gredecode, [g_sel, g_mm], tick_out, **sub)
         finer_btn.click(submit_redecode, refine_in, tick_out, **sub)
-        ultra_btn.click(submit_ultra, refine_in + [r6["flat_cb"], r6["flat_tap"], r6["flat_pct"]], tick_out, **sub)
-        g_ultra.click(submit_gultra, [g_sel, g_mm, g_r6["flat_cb"], g_r6["flat_tap"], g_r6["flat_pct"]], tick_out, **sub)
-        extras_out = [detail_img, finer_btn, ultra_btn, ultra_md, ultra_cmp] + round6_outputs(r6)
+        ultra_btn.click(submit_ultra, refine_in + [r6["flat_cb"], r6["flat_tap"], r6["flat_pct"]] + round7_submit(r7),
+                        tick_out, **sub)
+        g_ultra.click(submit_gultra, [g_sel, g_mm, g_r6["flat_cb"], g_r6["flat_tap"], g_r6["flat_pct"]]
+                      + round7_submit(g_r7), tick_out, **sub)
+        extras_out = [detail_img, finer_btn, ultra_btn, ultra_md, ultra_cmp] + round6_outputs(r6) + round7_outputs(r7)
         cur_gid.change(entry_extras, cur_gid, extras_out, **quiet)
-        g_sel.change(entry_extras, g_sel, [g_detail_img, g_finer, g_ultra, g_ultra_md, g_ultra_cmp] + round6_outputs(g_r6),
-                     **quiet)
+        g_sel.change(entry_extras, g_sel, [g_detail_img, g_finer, g_ultra, g_ultra_md, g_ultra_cmp] + round6_outputs(g_r6)
+                     + round7_outputs(g_r7), **quiet)
         round6_wire(r6, cur_gid, longest, tick_out, sub, ctx=b_state)
         round6_wire(g_r6, g_sel, g_mm, tick_out, sub)
+        round7_wire(r7, cur_gid, longest, tick_out, sub, ctx=b_state)
+        round7_wire(g_r7, g_sel, g_mm, tick_out, sub)
         g_an_btn.click(submit_analyse, [g_sel, g_mm], tick_out, **sub)
         # 精修的把關沒過時目前的作品不變（cur_gid 沒變）：畫完再更新一次比較圖
         sig["single"].change(render_single, [sig["single"], img], single_out + [img], **quiet).then(
@@ -5406,14 +6222,15 @@ def entry_extras(gid):
     """目前這件作品的細節圖、「再細一級」鈕、「二次精修（超細）」鈕＋說明、精修前後比較圖
     （單張分頁、作品庫共用；目前的作品一換就更新）。
     第六輪接在後面（round6_outputs 的順序）：臉部修平那一格、正面圖、提示、點的位置、修平結果、修平前後、
-    換個種子再精修鈕＋說明、抹平彩繪的勾選、抹平那一區。"""
+    換個種子再精修鈕＋說明、抹平彩繪的勾選、抹平那一區。
+    第七輪再接在後面：face_extras（round7_outputs 的順序）。"""
     d, meta, _ = _detail(gid) if gid else (None, None, None)
     off_img = gr.update(value=None, visible=False)
     off_md = gr.update(value="", visible=False)
     if not meta:
         return (off_img, _hide(), _hide(), off_md, off_img,
                 gr.update(visible=False, open=False), gr.update(value=None), "", None, off_md, off_img,
-                _hide(), off_md, gr.update(value=False, visible=False), _hide())
+                _hide(), off_md, gr.update(value=False, visible=False), _hide()) + face_extras(None, None)
     det = meta["files"].get("detail")
     p = os.path.join(d, det) if det else None
     img = gr.update(value=p, visible=True) if p and os.path.exists(p) else gr.update(value=None, visible=False)
@@ -5434,8 +6251,29 @@ def entry_extras(gid):
             gr.update(value=ff_res, visible=bool(ff_res)),
             gr.update(value=ff_cmp, visible=True) if ff_cmp else off_img,
             gr.update(visible=bool(rr)), gr.update(value=rr, visible=bool(rr)),
-            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide())
+            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide()) + face_extras(meta, d)
 
+
+def face_extras(meta, d):
+    """entry_extras 的第七輪部分：勾選（自動找到臉才預先勾）、那一區、照片、框、大小、提示、計畫、候選並排、改用哪一個、鈕、說明、
+    並排圖的標題。"""
+    off_img, off_md = gr.update(value=None, visible=False), gr.update(value="", visible=False)
+    can = bool(meta and REFINE_OK and can_ultra(meta, d)[0])
+    face = face_of(meta, d) if can else None
+    if can and (face or {}).get("by") == "auto":
+        opened = face_open(meta["id"], True)
+        top = (gr.update(value=True, visible=True),) + opened
+    else:
+        top = (gr.update(value=False, visible=can), _hide(), gr.update(value=None), None, gr.update(), "", "")
+    choices, run, holder = face_choices(meta)
+    if holder is None:
+        return top + (off_img, gr.update(choices=[], value=None, visible=False), _hide(), off_md, off_md)
+    p, on = face_strip_path(holder), bool(choices) and REFINE_OK
+    first = next((i for _l, i in choices if _face_ok(run["cands"][i])), choices[0][1] if choices else None)
+    return top + (gr.update(value=p, visible=True) if p else off_img,
+                  gr.update(choices=choices, value=first, visible=on),
+                  gr.update(visible=on), gr.update(value=pick_plan_md(choices, run), visible=True),
+                  gr.update(value=FACE_STRIP_MD, visible=True) if p else off_md)
 
 def ultra_compare(meta, d=None):
     """精修前後的比較圖：這筆就是超細的 → 它自己的；這筆精修過 → 最近那次的。沒有 → None。"""
@@ -5538,6 +6376,10 @@ def main():
         autoopt.cleanup(OUT_DIR, days=float((pf.get("auto") or {}).get("keep_days") or autoopt.KEEP_DAYS), log=log)
     except Exception as e:   # noqa: BLE001
         log("自動優化清理失敗：%r" % e)
+    try:
+        face_cleanup(OUT_DIR, FACE_KEEP_DAYS, log=log)
+    except Exception as e:   # noqa: BLE001
+        log("臉的候選清理失敗：%r" % e)
     setup_arbiter()
     if args.selftest:
         # 自我測試：到 setup_arbiter 為止都跟網頁一模一樣；不開網頁、不發通知、不自動停機
