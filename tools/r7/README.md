@@ -104,7 +104,9 @@ printf '%s\n' '{"id":9,"cmd":"load"}' \
  '{"id":2,"cmd":"run","image":"'$R7'/h2.png","mesh":"'$R7'/h2.glb","out":"'$R7'/h2-us.ply","seed":45}' '{"id":3,"cmd":"shutdown"}' | W
 ```
 
-Look at `h1.png` / `h2.png` before spending GPU time: the whole hat must be in the picture.
+Look at `h1.png` / `h2.png` before spending GPU time: the whole hat must be in the picture, and little else. The spec's
+cube (`--half 2.0` face radii) also takes in shoulders and anything standing beside the head; on the one figure tried by
+hand the head then filled about a third of the crop, and `--half 1.4` kept the whole hat. Use the smallest that does.
 
 ## E5: through the page
 

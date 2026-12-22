@@ -11,7 +11,8 @@ Uses this project's own pod/facepick.py, render.py, score.py, printprep.py: the 
   r7.py tiles  --face F.json --mesh M --dir D --tags a45,a46 --out strip.jpg [--quiet]   strip + D/metrics.json
   r7.py post   D/a45-full.ply --src M --cut C --face F.json                            -> D/a45-full-rep.glb + numbers
   r7.py same   A.lat B.lat                         (venv B: needs torch) how far apart two latent files are
-  r7.py headcrop --face F.json --mesh M --cut C --out-mesh H.glb --out-image H.png     E4: head only, photo cut the same way
+  r7.py headcrop --face F.json --mesh M --cut C --out-mesh H.glb --out-image H.png [--half 2.0]
+                                                   E4: head only, photo cut the same way
 
 A tag is the --tag letter(s) followed by the seed: a45 = a45.lat, a45-head.ply, a45-prev.ply, a45-full.ply.
 `tiles --quiet` prints only which picture is which tag, so the faces can be judged before the numbers are seen.
@@ -220,7 +221,7 @@ def cmd_headcrop(a):
     face, mesh, im = read(a.face), load(a.mesh), rgba(a.cut)
     c, r = np.asarray(face["centre"], float), float(face["radius"])
     v, f = np.asarray(mesh.vertices, float), np.asarray(mesh.faces)
-    keep = (np.abs(v - c) <= HEAD_CUBE * r).all(1)[f].all(1)
+    keep = (np.abs(v - c) <= a.half * r).all(1)[f].all(1)
     if not keep.any():
         raise SystemExit("no faces inside the head cube (is this mesh in the coarse mesh's frame? use the output of `post`)")
     head = trimesh.Trimesh(v, f[keep], process=False)
@@ -228,7 +229,7 @@ def cmd_headcrop(a):
     head.export(a.out_mesh)
     # photo: the box is `radius` wide on the model (facepick.locate), so pixels per model unit are known
     x, y, w, h = face["box"]
-    half = HEAD_CUBE * 3 ** 0.5 * r                        # a square that holds the turned cube whatever the angle
+    half = a.half * 3 ** 0.5 * r                        # a square that holds the turned cube whatever the angle
     px = int(round(half * max(w, h) / r))
     cx, cy = int(round(x + w / 2)), int(round(y + h / 2))
     ex = {}
@@ -275,7 +276,8 @@ def main():
     p = add("same", cmd_same)
     p.add_argument("a")
     p.add_argument("b")
-    add("headcrop", cmd_headcrop, "face", "mesh", "cut", "out-mesh", "out-image")
+    add("headcrop", cmd_headcrop, "face", "mesh", "cut", "out-mesh", "out-image").add_argument(
+        "--half", type=float, default=HEAD_CUBE, help="half side of the cube, in face radii")
     a = ap.parse_args()
     a.fn(a)
 

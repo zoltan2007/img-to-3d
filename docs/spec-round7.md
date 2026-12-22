@@ -21,7 +21,7 @@
 > 13. **Gallery after a job**: the page opens the entry the job returned, not the first entry it created (with a retry or a fallback the first one is the rejected piece). This also corrects round 6's retry in the gallery.
 > 14. **`ultra_typical` ignores face runs** (their total is not the time of one refinement); `face_typical` does the opposite.
 > 15. **`r7.py post`** cuts the finished mesh to the head box before comparing depths. Without that, body parts behind the head box count as difference: 0.084 instead of 0.027 on an identical synthetic shape (the rest is holes that the fake decode cuts on purpose), against a gate of 0.020.
-> 16. **`r7.py tiles --quiet`** (candidates can be judged before the numbers are seen, which G2 asks for), `locate --view`, and `r7_setup.py` (makes the §9 inputs) are additions. The FIG2 / FIG3 prompts in §9 were changed to clearly adult, fully clothed characters, because the pictures may become public examples.
+> 16. **`r7.py tiles --quiet`** (candidates can be judged before the numbers are seen, which G2 asks for), `locate --view`, and `r7_setup.py` (makes the §9 inputs) and `headcrop --half` are additions; with the 2.0 radii of §7 the head fills only about a third of the crop (tried on real files), which weakens E4, so the README says to use the smallest cube that keeps the hat. The FIG2 / FIG3 prompts in §9 were changed to clearly adult, fully clothed characters, because the pictures may become public examples.
 >
 > **Paths in the text below**: `scratchpad/…` is the researcher's sandbox (not in the repository).
 
