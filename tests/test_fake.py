@@ -4936,6 +4936,188 @@ def test_flatten_paint():
         app._run_refiner = orig
 
 
+# ───────────────────────── 第七輪：同一個種子同一個結果、臉多試幾次 ─────────────────────────
+
+_R7_SEEDING = r'''
+import sys, types
+sys.argv = ["w"]
+import worker_refine as w
+import numpy as np, torch, trimesh
+
+def draws(seed, mesh):
+    with w._seeded_numpy(seed):
+        return (np.random.rand(50), np.random.rand(50, 1), np.random.default_rng().choice(1000, 40, replace=False),
+                np.random.default_rng().random(5), w._sample_pointcloud(mesh, 200)[0].numpy(),
+                w._sample_pointcloud(mesh, 200)[0].numpy())
+
+same = lambda a, b: all(np.array_equal(x, y) for x, y in zip(a, b))
+mesh = trimesh.creation.icosphere(3)
+orig = np.random.default_rng
+np.random.seed(123)
+before = np.random.get_state()
+a, b = draws(0, mesh), draws(0, mesh)
+after = np.random.get_state()
+assert np.random.default_rng is orig, "離開之後要還原"
+assert before[0] == after[0] and np.array_equal(before[1], after[1]) and before[2:] == after[2:], "全域亂數狀態要還原"
+assert same(a, b), "兩次進去要一樣"
+assert not np.array_equal(a[2][:5], a[3]) and not np.array_equal(a[4], a[5]), "同一次裡面的第二次抽樣要不一樣"
+assert not np.array_equal(a[0], draws(1, mesh)[0]), "別的種子要不一樣"
+with w._seeded_numpy(0):
+    assert np.array_equal(np.random.default_rng(7).random(3), orig(7).random(3)), "有給種子的不動"
+try:
+    with w._seeded_numpy(0):
+        raise KeyError("x")
+except KeyError:
+    pass
+assert np.random.default_rng is orig, "中途出錯也要還原"
+
+# 長得像 ultrashape.surface_loaders 的替身：三種沒有種子的亂數
+mod = types.ModuleType("fake_surface_loaders")
+exec("""
+import numpy as np, torch, trimesh
+def sample_pointcloud(mesh, num=200000):
+    points, face_idx = mesh.sample(num, return_index=True)
+    normals = mesh.face_normals[face_idx]
+    return torch.from_numpy(points.astype(np.float32)), torch.from_numpy(normals.astype(np.float32))
+class SharpEdgeSurfaceLoader:
+    def __call__(self, path, normalize_scale=0.9999):
+        mesh = trimesh.load(path, force="mesh", process=False)
+        p, n = sample_pointcloud(mesh, num=3000)
+        r = np.random.rand(3000)
+        i = np.searchsorted(np.linspace(0, 1, len(mesh.vertices)), r)
+        s = torch.from_numpy(mesh.vertices[i % len(mesh.vertices)].astype(np.float32))
+        rng = np.random.default_rng()
+        a = rng.choice(3000, 1000, replace=False)
+        b = rng.choice(3000, 1000, replace=False)
+        return torch.cat([p[a], s[b]])
+""", mod.__dict__)
+path = sys.stdin.read().strip()
+mesh.export(path)
+ld = mod.SharpEdgeSurfaceLoader()
+assert not torch.equal(ld(path), ld(path)), "沒有固定之前：每次不一樣（這就是以前的問題）"
+w._seed_loader(mod)
+x, y = w._load_surface(ld, path, 0.99), w._load_surface(ld, path, 0.99)
+assert torch.equal(x, y), "固定之後：同一個網格兩次一模一樣"
+p, n = w._sample_pointcloud(mesh, 500)
+assert p.shape == (500, 3) and n.shape == (500, 3) and p.dtype == n.dtype == torch.float32
+assert abs(float(p.norm(dim=1).mean()) - 1) < 0.02 and float((p * n).sum(1).min()) > 0.9, "點在表面上、法線是那一面的"
+try:
+    w._seed_loader(types.ModuleType("empty"))
+    raise AssertionError("上游沒有這個函式要說")
+except RuntimeError as e:
+    assert "sample_pointcloud" in str(e)
+# 實驗 E3 的體素：頭的球裡面是 256 格、外面是 128 格 × 2、沒有重複、種子決定順序
+pc = torch.from_numpy(np.asarray(trimesh.sample.sample_surface(mesh, 200000, seed=1)[0]).astype(np.float32)) * 0.9
+head = {"c": [0, 0, 0.9], "r": 0.3}
+v = w._head_fine(pc, head, 45, 10 ** 6)[0]
+assert len(torch.unique(v, dim=0)) == len(v) and int(v.max()) < 256
+far = v[(((v.float() + 1) / 128 - 1) - torch.tensor(head["c"])).norm(dim=1) > 0.35]
+near = v[(((v.float() + .5) / 128 - 1) - torch.tensor(head["c"])).norm(dim=1) < 0.25]
+assert len(far) and bool((far % 2 == 0).all()) and bool((near % 2 == 1).any())
+plain = torch.unique(w._cells(pc, 128), dim=0)
+assert len(v) > len(plain)
+assert torch.equal(v, w._head_fine(pc, head, 45, 10 ** 6)[0]) and not torch.equal(v, w._head_fine(pc, head, 46, 10 ** 6)[0])
+assert w._head_fine(pc, head, 45, 1000).shape == (1, 1000, 3)
+print("SEEDING OK")
+'''
+
+
+def test_refine_seeded_sampling():
+    """第七輪 §2.1：二次精修的表面取樣固定種子 → 同一個網格得到同一組點（以前每次都不一樣，種子等於沒用）。
+    在另一個程序裡跑：worker_refine 一 import 就會把 stdout 改掉。"""
+    import subprocess
+    r = subprocess.run([sys.executable, "-c", _R7_SEEDING], cwd=POD, capture_output=True, text=True, timeout=120,
+                       input=os.path.join(TMP, "r7-seed.ply"))
+    assert r.returncode == 0 and "SEEDING OK" in r.stdout + r.stderr, (r.stdout + r.stderr)[-3000:]
+    with open(os.path.join(POD, "worker_refine.py"), encoding="utf-8") as fh:
+        src = fh.read()
+    assert "_seed_loader(surface_loaders)" in src.split("def load_real", 1)[1].split("\ndef ", 1)[0], "載入時就要換掉"
+    assert "_load_surface(loader" in src.split("def _surface_voxels", 1)[1].split("\ndef ", 1)[0]
+
+
+def _r7_worker(**env):
+    w = worker("refine", "worker_refine.py", env=dict({"IMG3D_FAKE_SECS": "0.05"}, **env))
+    w.start()
+    return w
+
+
+def test_refine_worker_sample_decode():
+    """第七輪 §2.2：sample 只存 latent 檔、decode 再解成網格（整個或一個方塊）；壞檔是乾淨的錯誤；OOM 照回報。"""
+    import trimesh
+    src = os.path.join(TMP, "r7-in.glb")
+    trimesh.creation.icosphere(4).export(src)
+    img = rgba_png(os.path.join(TMP, "r7-in.png"))
+    lat = lambda s: os.path.join(TMP, "r7-%s.lat" % s)
+    out = os.path.join(TMP, "r7-out.ply")
+
+    def dec(seed, **kw):
+        r = w.call("decode", latents=lat(seed), out=out, octree=kw.pop("octree", 1024), chunk=8000, **kw)
+        return r, (trimesh.load(out, process=False) if not r.get("empty") else None)
+    w = _r7_worker()
+    try:
+        w.call("load")
+        for s in (45, 46):
+            r = w.call("sample", image=img, mesh=src, seed=s, steps=30, num_latents=32768, scale=0.99, latents=lat(s))
+            assert os.path.exists(lat(s)) and {"secs", "vram_peak_gb", "settings", "voxels", "voxels_sha",
+                                               "tokens"} <= set(r) and r["settings"]["seed"] == s, r
+        r, a = dec(45)
+        assert abs(float(max(a.extents)) - 2 * 0.99) < 0.05 and r["actual"] == 1008 and r["n_faces_raw"] > 0
+        assert not r["watertight_raw"]
+        assert np.array_equal(dec(45)[1].vertices, a.vertices), "同一個檔案、同一個結果"
+        assert not np.array_equal(dec(46)[1].vertices, a.vertices), "種子不一樣，結果不一樣"
+        box = [-0.4, -0.4, 0.3, 0.4, 0.4, 1.0]
+        r, m = dec(45, bounds=box, octree=448)
+        assert len(m.faces) and (m.vertices >= np.array(box[:3]) - 1e-6).all() and (
+            m.vertices <= np.array(box[3:]) + 1e-6).all(), m.bounds
+        assert r["actual"] == 444 and r["watertight_raw"] is None
+        r, m = dec(45, bounds=[-0.1, -0.1, -0.1, 0.1, 0.1, 0.1], octree=192)
+        assert r["ok"] and r["empty"] is True and m is None, "方塊裡沒有表面不是錯誤"
+        with open(lat("bad"), "wb") as fh:
+            fh.write(b"\x00\x01nope")
+        for name, kw in (("gone", {}), ("bad", {}), ("45", {"bounds": [0, 0, 0, 0, 1, 1]})):
+            try:
+                dec(name, **kw)
+                raise AssertionError("%s 要是錯誤" % name)
+            except gpu.WorkerError as e:
+                assert not e.died and not e.oom and ("候選的資料檔" in str(e) or "bounds" in str(e)), e
+        assert w.call("ping")["pong"], "壞檔之後背景程式還活著"
+    finally:
+        w.stop()
+    w = _r7_worker(IMG3D_FAKE_REFINE_OOM="1")
+    try:
+        try:
+            w.call("sample", image=img, mesh=src, seed=1, latents=lat("oom"))
+            raise AssertionError("應該要 OOM")
+        except gpu.WorkerError as e:
+            assert e.oom and not e.died and not os.path.exists(lat("oom")), e
+        r = w.call("sample", image=img, mesh=src, seed=1, num_latents=16384, latents=lat("oom"))
+        assert r["settings"]["num_latents"] == 16384
+    finally:
+        w.stop()
+
+
+def test_refine_run_unchanged():
+    """第七輪：一般的二次精修（run）回傳的東西跟以前一樣，只多了 voxels、voxels_sha；形狀也跟以前一樣（跟種子無關）。"""
+    import trimesh
+    src = os.path.join(TMP, "r7-run.glb")
+    trimesh.creation.icosphere(4).export(src)
+    img = rgba_png(os.path.join(TMP, "r7-run.png"))
+    w = _r7_worker()
+    try:
+        got = []
+        for seed in (3, 4):
+            out = os.path.join(TMP, "r7-run-%d.ply" % seed)
+            r = w.call("run", image=img, mesh=src, out=out, seed=seed, steps=30, num_latents=32768, octree=1024, chunk=8000)
+            assert set(r) - {"id"} == {"ok", "n_faces_raw", "watertight_raw", "secs", "vram_peak_gb", "settings", "fake",
+                                       "voxels", "voxels_sha"}, sorted(r)
+            assert r["settings"] == {"steps": 30, "num_latents": 32768, "octree": 1024, "chunk": 8000, "scale": 0.99,
+                                     "seed": seed}
+            got.append(trimesh.load(out, process=False).vertices)
+        assert np.array_equal(got[0], got[1])
+    finally:
+        w.stop()
+
+
 def _stop_jobs():
     app = sys.modules.get("app")
     if app is not None and getattr(app, "JOBS", None) is not None:

@@ -79,7 +79,13 @@ CONTRACTS = [
      ["num_uniform_points", "num_sharp_points"]),
     ("ultrashape", "ultrashape/surface_loaders.py", "SharpEdgeSurfaceLoader", "__call__",
      ["mesh_or_mesh_path", "normalize_scale"], 1),
+    # 第七輪：這個函式被我們換成固定種子的版本（worker_refine._sample_pointcloud）
+    ("ultrashape", "ultrashape/surface_loaders.py", None, "sample_pointcloud", ["mesh", "num"], 1),
     ("ultrashape", "ultrashape/utils/voxelize.py", None, "voxelize_from_point", ["pc", "num_latents", "resolution"], 2),
+    # 第七輪：latent 檔案再解碼（整個、或只解頭的方塊）；取樣時多傳 output_type／guidance_scale
+    ("ultrashape", "ultrashape/pipelines.py", "DiTPipeline", "_export",
+     ["latents", "output_type", "box_v", "mc_level", "num_chunks", "octree_resolution", "mc_algo", "enable_pbar"], 7),
+    ("ultrashape", "ultrashape/pipelines.py", "UltraShapePipeline", "__call__", ["output_type", "guidance_scale"]),
     ("ultrashape", "ultrashape/models/autoencoders/model.py", "VectsetVAE", "enable_flashvdm_decoder", []),
     ("cubvh", "cubvh/api.py", None, "sparse_marching_cubes", ["coords", "corners", "iso"], 3),
 ]
@@ -114,6 +120,15 @@ FACTS = [
     ("ultrashape", "ultrashape/pipelines.py", 'callback = kwargs.pop("callback", None)'),
     ("ultrashape", "ultrashape/pipelines.py", "callback(step_idx, t, outputs)"),
     ("ultrashape", "ultrashape/pipelines.py", "        ), latents\n"),
+    # 第七輪：上游怎麼抽亂數（改了的話 worker_refine 的固定種子就管不到，要讓這裡先壞掉）、
+    # 只要 latent 的寫法、解碼器實際的格數（facepick.actual_res）、位置編碼的格數（實驗 E3）
+    ("ultrashape", "ultrashape/surface_loaders.py", "    rng = np.random.default_rng()\n"),
+    ("ultrashape", "ultrashape/surface_loaders.py", "np.random.rand(num)"),
+    ("ultrashape", "ultrashape/surface_loaders.py", "sample_pointcloud(mesh, num=num)"),
+    ("ultrashape", "ultrashape/pipelines.py", 'if not output_type == "latent":'),
+    ("ultrashape", "ultrashape/models/autoencoders/volume_decoders.py",
+     "resolutions[0] = round(resolutions[0] / mini_grid_num) * mini_grid_num - 1"),
+    ("ultrashape", "ultrashape/models/denoisers/dit_mask.py", "current_res=self.voxel_query_res"),
     ("ultrashape", "configs/infer_dit_refine.yaml", "voxel_query_res: &voxel_query_res 128"),
     ("ultrashape", "configs/infer_dit_refine.yaml", "target: ultrashape.models.denoisers.dit_mask.RefineDiT"),
     ("ultrashape", "configs/infer_dit_refine.yaml", "target: ultrashape.models.conditioner_mask.SingleImageEncoder"),
