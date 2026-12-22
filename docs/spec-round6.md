@@ -2,6 +2,10 @@
 
 > **Implementation notes (2026-12-22, round 6 Phase A implemented).** Built in the order of §10, steps 1–7, on branch `dev`. **Phase B (Direct3D-V3) and Phase C (上色) are not built**: `docs/gpu-results-round6.md` does not exist yet, so per §6 only Phase A was done; `setup.sh`, `upstream_contract.py`, doctor and self-test are unchanged. Nothing ran on a GPU. CPU parts ran for real in `tests/test_fake.py` (122 tests, 6 new: `test_facefix_pick_and_relax`, `test_closeup_and_detail_centre`, `test_facefix_app_and_jobs`, `test_reroll_ultra`, `test_refine_subject_px_line`, `test_flatten_paint`), the page in `--fake` mode on an iPhone 13 viewport (Playwright). The bake-off scripts are in `tools/r6/` (`r6_tools.py` reuses `pod/facefix.py`, `pod/preprocess.py flatten_paint` and `render.closeup`; `r6_d3d.py`, `r6_paint.py` are the researcher's drivers, unchanged apart from their header, **never run**), with the §8 commands in `tools/r6/README.md`. `gallery_store.APP_VERSION = "2026-12-22.1"`.
 >
+> **After the bake-off (2026-12-22, `docs/gpu-results-round6.md`)**: F2 and H1 did not pass and stay out; D was not run
+> (gated image encoder); T1 passes for objects, not for faces. Added because of what the runs showed: repair keeps separate
+> parts, `score.drift` in the refinement guard, one automatic retry with the next seed (`app.refine_retry`).
+>
 > **Gated constants** (one line each, after the bake-off): `FLATTEN_PAINT_ON` (`pod/app.py`, `False`, gate F2); `facefix.ROUNDS`, `facefix.SIGMA_FRAC`, `facefix.RADIUS_PCT` (gate A1, §8.4).
 >
 > **Where the code differs from the text, and why:**

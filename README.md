@@ -43,7 +43,13 @@
 
 ## 範例
 
-下面都是這套系統在 RTX 3090 上實際算出來的網格（沒有貼圖，所以是灰色的），輸入是**一張**市售公仔的商品照。
+**只用一句話**（「一台復古底片相機，方正的金屬機身，銳利的邊角，鏡頭和旋鈕」→ 自動畫圖 → 3D；左：第一次生成，右：二次精修）
+
+![復古相機：左邊是第一次生成，右邊是二次精修之後](docs/images/example-camera.jpg)
+
+旋鈕和鏡頭的滾花、觀景窗的框、機身的稜線在二次精修後變清楚。
+
+再來是照片。下面都是這套系統在 RTX 3090 上實際算出來的網格（沒有貼圖，所以是灰色的），輸入是**一張**市售公仔的商品照。
 同一個物件，照片裡有細長的燈架、鏈條、毛領，算是偏難的題目。
 
 **一張照片 → 第一次生成（左）→ 二次精修（右）**
@@ -168,7 +174,8 @@ Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論�
 
 ### 各模型實測用到的顯示記憶體和時間
 
-2026-11-30 在 RunPod 上量的，詳細數字在 [docs/gpu-results-2026-11-30.md](docs/gpu-results-2026-11-30.md)。
+2026-11-30 在 RunPod 上量的，詳細數字在 [docs/gpu-results-2026-11-30.md](docs/gpu-results-2026-11-30.md)；
+第六輪（2026-12-22）的比較在 [docs/gpu-results-round6.md](docs/gpu-results-round6.md)。
 
 | 步驟 | 顯示記憶體高峰 | 時間 | 量的時候用的卡 |
 |---|---|---|---|
@@ -220,11 +227,14 @@ Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論�
 
 - `start.ps1`／`fetch.ps1` 沒有在真的 Windows 上跑過（只做過語法層級的檢查，請先跑 `tools\check-ps.ps1`）。
 - TRELLIS.2 整條路。
+- 臉部修平：在真的公仔上跑過，但那張臉沒有被刻出眼睛，所以還沒證明它修得好它要修的問題。
 - 二次精修的省記憶體設定、20 GB 以下的顯卡、對 TripoSG 結果做二次精修。
 - RunPod 以外的主機。
 
 **已知的限制**：
 
+- **二次精修看運氣**：同一個公仔做 6 次，有 2 次跑掉（臉上多一條帶子、頭上長出一塊）。系統會量表面離原本多遠，
+  超過就自動換種子重做一次（時間加倍），還是不行就留原本那件；沒量出來的小毛病還是要自己看。
 - **只有形狀，沒有顏色貼圖。**
 - 背面是模型猜的；單張照片看不到的地方不會是對的。
 - 細長的東西（桿子、鏈條、帶子）容易太薄，列印前要看壁厚分析。
@@ -238,7 +248,7 @@ Tripo 的正式模型是封閉的，公開的只有同一個團隊的研究論�
 pod/            在伺服器上跑的全部程式（網頁 app.py、背景工作 jobs.py、顯卡排程 gpu_arbiter.py、
                 前處理 preprocess.py、列印整理 printprep.py、評分 score.py、自動優化 autoopt.py、臉部修平 facefix.py、
                 各模型的背景程式 worker_*.py、安裝 setup.sh／install.sh、自我檢查 doctor.py …）
-tests/          tests/test_fake.py：不需要顯卡的測試（122 個）
+tests/          tests/test_fake.py：不需要顯卡的測試（125 個）
 tools/          tools/check-ps.ps1（檢查 PowerShell 腳本）、tools/r5/、tools/r6/（上顯卡的實驗腳本）
 docs/           使用手冊 manual.md、設計紀錄 spec*.md、實測數字 gpu-results-*.md
 start.ps1       Windows：上傳、安裝、啟動
@@ -253,7 +263,7 @@ fetch.ps1       Windows：下載作品庫或紀錄包
 python -m venv venv && venv/bin/pip install "gradio==5.50.0" trimesh "numpy<2" scipy scikit-image opencv-python-headless \
     pymeshlab pymeshfix "manifold3d==3.5.4" pillow torch
 # 版本最好跟 pod/setup.sh 的 pins-a.txt 一樣（有一個測試會比對）；Linux 上 pymeshlab 要 libOpenGL.so.0（apt-get install libopengl0）
-venv/bin/python tests/test_fake.py        # 122 個測試，約 9 分鐘；不會連任何外部服務
+venv/bin/python tests/test_fake.py        # 125 個測試，約 9 分鐘；不會連任何外部服務
 ```
 
 改了 `pod/` 之後請跑完測試，並用手機尺寸實際點過一次假模式的網頁。
