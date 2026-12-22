@@ -14,11 +14,12 @@ def cyl(cx, cy, rx, ry, z0, z1, n=96):
     t = np.linspace(0, 2 * np.pi, n, endpoint=False); q = np.r_[np.c_[cx + rx * np.cos(t), cy + ry * np.sin(t), np.full(n, z0)], np.c_[cx + rx * np.cos(t), cy + ry * np.sin(t), np.full(n, z1)]]
     return man(trimesh.convex.convex_hull((q - base) @ inv.T))
 zf = cam(np.asarray(Sm.vertices, float)); sel = (abs(zf[:, 0] - 150) < 6) & (abs(zf[:, 1] - 185) < 6); z = zf[sel, 2].max(); print("face depth", z.round(1), "px/unit", round(u, 1))
-face = cyl(153, 180, 60, 60, z - 45, z + 90)
+ELL = [(153, 180, 60, 60), (110, 117, 36, 38)]          # face, hair clips
+face = cyl(*ELL[0], z - 45, z + 90) + cyl(*ELL[1], z - 45, z + 90)
 T = np.load("out7/T-A.npy"); pl = ld("out7/head-placed2.glb"); cc = pl.bounds.mean(0); uu = max(pl.extents) * .56 / 280                 # brim plane y = 60.6 + .18x + .68z (px units) in this frame
 g = np.array([-.18, 1, -.68]); nv = g @ T[:3, :3] / uu; off = 60.6 - g @ ((T[:3, 3] - cc) / uu); L = np.linalg.norm(nv); nv, off = nv / L, off / L - 3 / L
 from scipy.spatial import cKDTree                                        # near the cut, lay the refined surface onto the source: no visible step
-Rf = trimesh.Trimesh(Rf.vertices, Rf.faces, process=True); v = np.asarray(Rf.vertices, float); q = cam(v); el = (np.hypot((q[:, 0] - 153) / 60, (q[:, 1] - 180) / 60) - 1) * 60; el = np.where(q[:, 2] > z - 45, np.abs(el), 99)
+Rf = trimesh.Trimesh(Rf.vertices, Rf.faces, process=True); v = np.asarray(Rf.vertices, float); q = cam(v); el = np.min([(np.hypot((q[:, 0] - a) / rx, (q[:, 1] - b) / ry) - 1) * min(rx, ry) for a, b, rx, ry in ELL], axis=0); el = np.where(q[:, 2] > z - 45, np.abs(el), 99)
 gap = np.minimum(el, np.abs(v @ nv - off) * u); wg = np.clip(1 - (gap - 1.5) / 11, 0, 1); wg = wg * wg * (3 - 2 * wg); near = np.nonzero(wg > 0)[0]; Sn = np.asarray(Sm.vertices, float); tri = Sn[np.asarray(Sm.faces)]
 sp_, fi = trimesh.sample.sample_surface(Sm, 1500000, seed=0); fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]); fn /= np.maximum(1e-12, np.linalg.norm(fn, axis=1))[:, None]
 d, i = cKDTree(sp_).query(v[near], workers=-1); n_ = fn[fi[i]]; along = ((sp_[i] - v[near]) * n_).sum(1); same = (n_ * np.asarray(Rf.vertex_normals)[near]).sum(1) > .3; good = (d < .035) & same
