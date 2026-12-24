@@ -1,6 +1,7 @@
 # Round 8 prototypes: a part of the photo generated on its own, then put back
 
-**Prototypes, not part of the page.** Coordinates and colour thresholds are for one test figure (its photo is not in the
+**Prototypes.** The generic part (crop, place, cut, join, neck band, refined hair + unrefined face) is now in the page:
+`pod/headswap.py`, see `docs/spec-round8.md`. Eyes, hat patches, lamp and trouser leg stay here: they were traced by hand. Coordinates and colour thresholds are for one test figure (its photo is not in the
 repository). Why: in a full-figure photo the face is so small that the *coarse* mesh has no face, and refinement can only
 sharpen a wrong shape. More refinement seeds (round 7) cannot fix that.
 

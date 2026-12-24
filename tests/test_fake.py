@@ -2667,6 +2667,10 @@ def test_jobs_lifecycle_and_persistence():
     assert j["progress"]["desc"] == "最後" and j["notes"] == ["提醒一下"], j
     p = jobs.decode(j["payload"])
     assert p[0] == "b" and p[1].endswith(".png") and os.path.exists(p[1]), p
+    for _ in range(100):               # 狀態先寫好才刪（中途當掉還能重跑），電腦忙的時候會晚一點點
+        if not os.path.exists(os.path.join(m.root, job["id"], "in")):
+            break
+        time.sleep(0.05)
     assert not os.path.exists(os.path.join(m.root, job["id"], "in")), "做完就刪輸入的複本"
     assert not m.busy()
     m.stop()
@@ -4705,7 +4709,7 @@ def test_facefix_app_and_jobs():
     except gr.Error as e:
         assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
     ex = app.entry_extras(gid)
-    assert len(ex) == 27 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
+    assert len(ex) == 40 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
     stl0 = open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read()
     out = app.submit_facefix(gid, tap, 15, "normal", "fill", 80, None)
     assert len(out) == 16
@@ -5580,7 +5584,7 @@ def test_face_pick_job():
         rs = app.render_single()
         assert rs[10] == nid and "改用這個臉" in rs[2]
         ex = app.entry_extras(nid)
-        assert len(ex) == 27 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
+        assert len(ex) == 40 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
         assert ex[23]["choices"] == [("第 2 個（種子 45）", 1), ("第 3 個（種子 46）", 2)] and ex[23]["value"] == 1
         assert ex[24]["visible"] and "不用重算" in ex[25]["value"] and "候選留到 20" in ex[25]["value"], ex[25]
         calls.clear()
@@ -5715,7 +5719,7 @@ def test_face_ui_plan_and_submit():
         # 關著：不自動找
         assert app.face_of(m) is None and not seen
         ex = app.entry_extras(gid)
-        assert len(ex) == 27 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
+        assert len(ex) == 40 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
         assert not ex[22]["visible"] and not ex[23]["visible"] and not ex[24]["visible"] and not ex[25]["visible"]
         o = app.face_open(gid, True, 3)
         assert o[0]["visible"] and o[1]["value"] is not None and o[2] is None and o[4] == "請在照片上點一下臉的中間。" and "臉多試" in o[5]
@@ -5787,8 +5791,300 @@ def test_no_face_path_untouched():
     assert "face" not in m and "face" not in m["ultra"] and "face_cands" not in m["files"]
     assert "face" not in src and "face_run" not in src and not os.path.exists(os.path.join(app.OUT_DIR, "_face"))
     ex = app.entry_extras(nid)
-    assert len(ex) == 27 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
+    assert len(ex) == 40 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
     assert app.detail_centre(m, None) is None and app.entry_extras(None)[15]["visible"] is False
+
+
+# ───────────────────────── 第八輪：頭單獨重做 ─────────────────────────
+
+def _r8_union(parts):
+    import manifold3d as m3
+    import trimesh
+    ss = [m3.Manifold(m3.Mesh(np.asarray(p.vertices, np.float32), np.asarray(p.faces, np.uint32))) for p in parts]
+    g = m3.Manifold.batch_boolean(ss, m3.OpType.Add).to_mesh()
+    return trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=False)
+
+
+def _r8_head(nose=0.14, spikes=0.0, neck=True):
+    """頭（半徑約 1，中心在原點）：鼻子、偏一邊的帽子、一段脖子。spikes：頭髮上的細紋（精修過的樣子）。"""
+    import trimesh
+    m = trimesh.creation.icosphere(5, 1.0)
+    n = np.asarray(m.vertices)
+    c = np.array([0, -0.1, 1.0]) / np.linalg.norm([0, -0.1, 1.0])
+    r = 1 + nose * np.exp(-((n - c) ** 2).sum(1) / (2 * 0.12 ** 2))
+    r = r + spikes * np.sin(18 * np.arctan2(n[:, 0], n[:, 2])) * (n[:, 1] < 0.8)
+    parts = [trimesh.Trimesh(n * r[:, None], m.faces, process=False)]
+    hat = trimesh.creation.cylinder(radius=0.9, height=0.35, sections=48)
+    hat.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
+    hat.apply_transform(trimesh.transformations.rotation_matrix(0.25, [0, 0, 1]))
+    hat.apply_translation([-0.3, 0.95, 0])
+    parts.append(hat)
+    if neck:
+        k = trimesh.creation.cylinder(radius=0.38, height=1.0, sections=48)
+        k.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
+        k.apply_translation([0, -1.05, -0.05])
+        parts.append(k)
+    return _r8_union(parts)
+
+
+def _r8_figure():
+    """身體＋很粗的頭（沒有鼻子）＋旁邊一根連著底座的直桿。臉在 (0.1, 2.3, …)、頭的半徑 0.32。"""
+    import trimesh
+    head = _r8_head(nose=0.0)
+    head.apply_scale(0.32)
+    head.apply_translation([0.1, 2.3, 0.0])
+    body = trimesh.creation.box(extents=[0.9, 1.7, 0.45])
+    body.apply_translation([0.1, 1.0, 0])
+    base = trimesh.creation.box(extents=[2.2, 0.2, 1.0])
+    base.apply_translation([0, 0.1, 0])
+    rod = trimesh.creation.box(extents=[0.1, 2.9, 0.1])
+    rod.apply_translation([-0.75, 1.5, 0])
+    return _r8_union([head, body, base, rod])
+
+
+def _r8_box(project, cx=0.1, cy=2.3, r=0.3):
+    """臉的框（照片像素）：中心在臉、寬高約一張臉。"""
+    x0, y0 = project([cx - r * 0.8, cy + r * 0.75, 0.3])
+    x1, y1 = project([cx + r * 0.8, cy - r * 0.95, 0.3])
+    return [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
+
+
+def test_headswap_geometry():
+    """第八輪（幾何）：裁頭（不要直桿、不要肩膀）→ 相機來回 → 換上新的頭：封閉、直桿和身體不動、新的鼻子在對的地方；
+    不封閉、太小、位置不對 → 中文的 SwapError；精修過的頭髮＋原本的臉合在一起。"""
+    import headswap as hs
+    import trimesh
+    fig = _r8_figure()
+    assert fig.is_watertight
+    photo, project = _r7_photo(fig, size=1200, el=0)
+    box = _r8_box(project)
+    im, off = hs.crop(photo, box)
+    a = np.zeros((1200 + 400, 1200 + 400), bool)
+    c = np.asarray(im)[..., 3] > 127
+    a[off[1] + 200:off[1] + 200 + c.shape[0], off[0] + 200:off[0] + 200 + c.shape[1]] = c
+    a = a[200:1400, 200:1400]
+    rod = [int(t) for t in project([-0.75, 2.4, 0.05])]
+    sh = [int(t) for t in project([-0.25, 1.75, 0.2])]
+    assert np.asarray(photo)[rod[1], rod[0], 3] and not a[rod[1], rod[0]], "旁邊的直桿不要"
+    assert np.asarray(photo)[sh[1], sh[0], 3] and not a[sh[1], sh[0]], "肩膀不要"
+    top = [int(t) for t in project([0.0, 2.6, 0.0])]
+    nk = [int(t) for t in project([0.1, 1.93, 0.1])]
+    assert a[top[1], top[0]] and a[nk[1], nk[0]], "帽子和一小段脖子要在"
+    cb = hs.camera(fig, photo, 0.0)
+    p = np.array([[0.1, 2.3, 0.3], [-0.75, 0.5, 0.0]])
+    q = hs.to_photo(p, cb)
+    assert np.abs(q[:, :2] * [1, -1] - [project(t) for t in p]).max() < 8 and np.allclose(hs.to_model(q, cb), p)
+    new = _r8_head(nose=0.2)
+    new.apply_scale(0.7)                                   # 生成的頭自己的大小、位置
+    new.apply_translation([0.3, -0.2, 0.5])
+    ch = hs.camera(new, im, 0.0, 0.8, "頭")
+    face = (box[0] + box[2] / 2, box[1] + box[3] / 2)
+    logs = []
+    out, info = hs.swap(fig, cb, new, ch, off, face, logs.append)
+    assert out.is_watertight and info["pieces"] == 1, (info, logs)
+    size = lambda m, lo, hi: m.vertices[((m.vertices > lo) & (m.vertices < hi)).all(1)]
+    assert abs(size(out, [-0.85, 2.0, -1], [-0.65, 9, 1])[:, 1].max() - 2.95) < 1e-3, "直桿還在"
+    assert np.allclose(out.bounds[0], fig.bounds[0], atol=1e-3) and np.allclose(out.bounds[1], fig.bounds[1], atol=2e-3)
+    f0, f1 = (size(m, [0.02, 2.2, 0.2], [0.18, 2.36, 9])[:, 2].max() for m in (fig, out))
+    assert f1 - f0 > 0.03, ("新的鼻子", f0, f1)
+    w = size(out, [-0.4, 2.0, -1], [0.6, 2.9, 1])
+    assert abs(np.ptp(w[:, 0]) - np.ptp(size(fig, [-0.4, 2.0, -1], [0.6, 2.9, 1])[:, 0])) < 0.04, "頭的大小照照片"
+    assert abs(info["face"][0] - 0.1) < 0.05 and abs(info["face"][1] - 2.3) < 0.1, info
+
+    def bad(fn, word):
+        try:
+            fn()
+            raise AssertionError("要擋：%s" % word)
+        except hs.SwapError as e:
+            assert word in str(e), e
+    hole = trimesh.Trimesh(fig.vertices, fig.faces[50:], process=False)
+    bad(lambda: hs.swap(hole, cb, new, ch, off, face, logs.append), "封閉")
+    bad(lambda: hs.swap(fig, cb, new, ch, (off[0] + 700, off[1]), face, logs.append), "疊在一起")
+    bad(lambda: hs.crop(photo.resize((240, 240)), [int(t / 5) for t in box]), "太小")
+    bad(lambda: hs.crop(photo, [5, 5, 60, 60]), "沒有東西")
+    bad(lambda: hs.camera(trimesh.creation.box(extents=[3, 0.2, 0.2]), im, 0.0, 0.8, "頭"), "對不起來")
+    # 精修過的：整體小 3 %、偏一點、頭髮有細紋、鼻子不見了 → 對回來以後，臉是原本的、頭髮是精修的
+    fine = _r8_head(nose=0.0, spikes=0.012)
+    fine.apply_scale(0.7 * 0.97)
+    fine.apply_translation([0.31, -0.19, 0.49])
+    T = hs.align(fine, new)
+    assert abs(np.cbrt(np.linalg.det(T[:3, :3])) - 1 / 0.97) < 0.01, T
+    fine.apply_transform(T)
+    mix = hs.blend(new, fine, ch, (box[0] - off[0], box[1] - off[1], box[2], box[3]), logs.append)
+    assert mix.is_watertight
+    z = lambda m: size(m, [0.2, -0.35, 0], [0.4, -0.2, 9])[:, 2].max()
+    assert abs(z(mix) - z(new)) < 0.01 < z(new) - z(fine), ("臉要用原本的", z(mix), z(new), z(fine))
+    back = lambda m: np.linalg.norm((size(m, [-9, -0.35, -9], [9, -0.05, 0.35]) - [0.3, -0.2, 0.5])[:, [0, 2]], axis=1)
+    assert back(mix).max() > back(new).max() + 0.003, "頭髮要用精修過的"
+
+
+def _r8_app(name):
+    app = _ultra_app(name)
+    app.AVAILABLE = ["triposg", "hunyuan21"]
+    fig = _r8_figure()
+    gid = _ff_entry(app, fig, "fig")
+    d = store.entry_dir(app.OUT_DIR, gid)
+    photo, project = _r7_photo(fig, size=1200, el=0)
+    photo.save(os.path.join(d, "cutout.png"))
+    store.update_meta(app.OUT_DIR, gid, score={"view": {"az": 0.0, "el": 0.0}, "total": 80.0, "sil": 80.0})
+    return app, gid, _r8_box(project)
+
+
+def test_head_remake_app():
+    """第八輪（app）：打開那一格 → 點臉 → 看到裁出來的頭 → 背景工作 head → 新的一件（封閉、fixed_from、候選並排、前後比較）→
+    改用另一個頭（hpick）、勾頭髮精修 → 做過的直接回；作品庫那邊也一樣；過期清掉；之後不能整件再精修。"""
+    import gradio as gr
+    app, gid, box = _r8_app("r8app")
+    src = _meta(app, gid)
+    ex = app.entry_extras(gid)
+    assert len(ex) == 40 and ex[27]["visible"] and not any(x["visible"] for x in ex[32:]), ex[27:]
+    o = app.head_open(gid)
+    assert o[0]["value"] is not None and "生成 4 個頭" in o[5] and "估的" in o[5] and "**先**按「二次精修" in o[5], o[5]
+    k = app.FACE_PHOTO / 1200.0
+    im, got, prev, hint = app.head_place(gid, [(box[0] + box[2] / 2) * k, (box[1] + box[3] / 2) * k], 8)
+    assert got and prev["visible"] and prev["value"].size[0] > 90 and "裁出來的頭" in hint, hint
+    _im, _g, prev, hint = app.head_resize(gid, got, 12)
+    assert prev["visible"] and _g[2] > got[2]
+    assert app.head_place(gid, [2, 2], 8, got)[3] == app.FACE_MISS
+    for bad, word in ((lambda: app.submit_head(gid, 80, None, 2), "點一下臉"), (lambda: app.submit_head(None, 80, box, 2), "先生成"),
+                      (lambda: app.submit_hpick(gid, 0, False, 80), "沒有頭的候選")):
+        try:
+            bad()
+            raise AssertionError(word)
+        except gr.Error as e:
+            assert word in _msg(e), _msg(e)
+    app.submit_head(gid, 80, box, 2, None)
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 180)
+    assert j["kind"] == "head" and j["status"] == "done", j.get("error")
+    nid = j["entries"][0]
+    m, d = _meta(app, nid), store.entry_dir(app.OUT_DIR, nid)
+    h = m["head"]
+    assert m["fixed_from"] == gid and h["from"] == gid and h["n"] == 2 and not h["fine"] and h["by"] == "auto", h
+    assert m["result"]["watertight"] and m["files"]["stl"] and m["face"]["box"] == box
+    for f in ("head_compare", "head_cands", "detail"):
+        assert os.path.exists(os.path.join(d, m["files"][f])), f
+    assert not [x for x in os.listdir(d) if ".tmp" in x]
+    run = app.head_run(h["run"])
+    assert [c["model"] for c in run["cands"]] == ["hunyuan21", "triposg"] and [c["seed"] for c in run["cands"]] == [7, 7]
+    assert all(c["file"] and c["tile"] and not c["error"] and c["iou"] > 0.8 for c in run["cands"]), run["cands"]
+    assert _meta(app, gid)["head_last"]["gid"] == nid and _meta(app, gid)["files"] == src["files"], "原本那筆不動"
+    assert "換頭 · " in app.caption(m) and "頭單獨重做自" in app.detail_md(m)
+    ok, why = app.can_ultra(m)
+    assert not ok and "臉蓋掉" in why
+    rs = app.render_single()
+    assert rs[10] == nid and "下面是 2 個頭並排" in rs[2], rs[2]
+    ex = app.entry_extras(nid)
+    assert ex[32]["value"].endswith("head-compare.jpg") and ex[34]["value"].endswith("head-cands.jpg") and ex[35]["visible"]
+    assert len(ex[35]["choices"]) == 2 and "現在用的" in ex[35]["choices"][h["index"]][0] and ex[36]["visible"] and ex[37]["visible"]
+    # 換另一個頭（作品庫）
+    other = 1 - h["index"]
+    app.submit_ghpick(nid, other, False, 80)
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 180)
+    assert j["kind"] == "ghpick" and j["status"] == "done", j.get("error")
+    m2 = _meta(app, j["entries"][0])
+    assert m2["head"]["index"] == other and m2["head"]["by"] == "user" and m2["fixed_from"] == gid
+    g = app.render_gallery("x", "all", False, 60, None, None)
+    assert g[5] == m2["id"] and "換了頭的那一件做好了" in g[8], g[8]
+    n0 = len(store.list_entries(app.OUT_DIR))
+    assert app.head_pick(nid, other)[3] == m2["id"] and len(store.list_entries(app.OUT_DIR)) == n0, "做過的直接回"
+    # 頭髮精修：叫一次二次精修，用的是頭、不是整件
+    w, calls = app.ARB.workers["refine"], []
+    orig = type(w).call
+
+    def spy(cmd, *a, **k):
+        calls.append((cmd, k))
+        return orig(w, cmd, *a, **k)
+    w.call = spy
+    _v, _f, info, fid, _x = app.head_pick(nid, 0, True)
+    m3 = _meta(app, fid)
+    rn = [k for c, k in calls if c == "run"]
+    assert len(rn) == 1 and "_head" in rn[0]["mesh"] and "_head" in rn[0]["image"], calls
+    assert m3["result"]["watertight"] and (m3["head"]["fine"] or "頭髮精修沒有成功" in info), info
+    assert m3["head"]["fine"], info
+    # 精修失敗 → 用沒精修的、說清楚
+    real = app.headswap.blend
+
+    def boom(*a, **k):
+        raise app.headswap.SwapError("精修前後的頭差太多，混不起來。")
+    app.headswap.blend = boom
+    try:
+        _v, _f, info, fid, _x = app.head_pick(nid, 1, True)
+    finally:
+        app.headswap.blend = real
+    assert not _meta(app, fid)["head"]["fine"] and "頭髮精修沒有成功（精修前後" in info, info
+    # 過期 → 網格清掉、小圖留著、不能再換
+    rd = app.head_run_dir(h["run"])
+    old = time.time() - 30 * 86400
+    os.utime(os.path.join(rd, "run.json"), (old, old))
+    assert app.face_cleanup(app.OUT_DIR, 14, log=lambda t: None, folder=app.HEAD_DIR, ends=(".glb", ".ply", ".tmp")) == 1
+    assert not [x for x in os.listdir(rd) if x.endswith(".glb")] and os.path.exists(os.path.join(rd, "cand-0.jpg"))
+    ex = app.entry_extras(nid)
+    assert not ex[35]["visible"] and "已經清掉了" in ex[38]["value"]
+    try:
+        app.submit_hpick(nid, 0, False, 80)
+        raise AssertionError("清掉了要擋")
+    except gr.Error as e:
+        assert app.HEAD_GONE in _msg(e)
+
+
+def test_head_remake_failures():
+    """第八輪 §失敗：一個模型失敗 → 用另一個；第一個接不起來 → 自動換下一個；全部失敗、接不起來 → 中文錯誤，作品庫沒有做一半的東西；
+    草稿、多張、沒有臉的框不能用。"""
+    import gradio as gr
+    app, gid, box = _r8_app("r8fail")
+    n0 = len(store.list_entries(app.OUT_DIR))
+    hs, real_old, real_swap = app.headswap, app.headswap.old_head, app.headswap.swap
+    n = []
+
+    def once(*a, **k):
+        n.append(1)
+        if len(n) == 1:
+            raise RuntimeError("CUDA error")
+        return real_old(*a, **k)
+    hs.old_head = once
+    try:
+        _v, _f, info, nid, _x = app.head_remake(gid, 80, None, 2, box)
+        run = app.head_run(_meta(app, nid)["head"]["run"])
+        assert run["cands"][0]["error"] and not run["cands"][0]["file"] and _meta(app, nid)["head"]["index"] == 1
+        assert [i for _l, i in app.head_choices(_meta(app, nid))[0]] == [1]
+    finally:
+        hs.old_head = real_old
+    n.clear()
+
+    def swap1(*a, **k):
+        n.append(1)
+        if len(n) == 1:
+            raise hs.SwapError("新的頭沒有碰到身體，接不起來（脖子對不到）。")
+        return real_swap(*a, **k)
+    hs.swap = swap1
+    try:
+        _v, _f, info, nid, _x = app.head_remake(gid, 80, None, 2, box)
+    finally:
+        hs.swap = real_swap
+    run = app.head_run(_meta(app, nid)["head"]["run"])
+    assert len(n) == 2 and sum(bool(c["error"]) for c in run["cands"]) == 1
+    assert any("不建議" in t for t, _i in app.head_choices(_meta(app, nid))[0])
+    n1 = len(store.list_entries(app.OUT_DIR))
+    assert n1 == n0 + 2
+
+    def never(*a, **k):
+        raise hs.SwapError("新的頭沒有碰到身體，接不起來（脖子對不到）。")
+
+    def dead(*a, **k):
+        raise RuntimeError("boom")
+    for name, fn, word in (("swap", never, "脖子對不到"), ("old_head", dead, "")):
+        keep = getattr(hs, name)
+        setattr(hs, name, fn)
+        try:
+            app.head_remake(gid, 80, None, 2, box)
+            raise AssertionError("要擋")
+        except gr.Error as e:
+            assert word in _msg(e), _msg(e)
+        finally:
+            setattr(hs, name, keep)
+    assert len(store.list_entries(app.OUT_DIR)) == n1 and len([x for x in os.listdir(app.OUT_DIR) if store.ID_RE.match(x)]) == n1
+    m = _meta(app, gid)
+    assert not app.can_head(dict(m, params={"preset": "draft"}))[0] and not app.can_head(dict(m, mode="multi"))[0]
 
 
 def _stop_jobs():

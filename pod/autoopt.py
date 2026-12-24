@@ -69,7 +69,8 @@ REFINER_ON = False
 # ultra：2026-11-30 用 app 的流程實測 8 分 56 秒（精修 349 秒＋簡化 377 萬 → 80 萬面 68 秒＋修補／報告 63 秒＋存檔）
 # us_*：臉多試幾次（第七輪）每一段：取樣一次、完整解碼（2026-12-22 在 RTX 3090 上量的）、先看頭＋粗的整體、整理（這兩個還是估的）
 GUESS = {"load": 47, "cand": 43, "fine": 45, "finer": 100, "ultra": 540,
-         "us_sample": 345, "us_decode": 60, "us_prev": 20, "us_post": 150}
+         "us_sample": 345, "us_decode": 60, "us_prev": 20, "us_post": 150,
+         "head_cand": 75, "head_join": 120, "head_fine": 660}      # 第八輪：頭單獨重做（一個頭、接回去＋存檔、頭髮精修；都還是估的）
 MAX_ROUNDS_TOTAL = 6      # 「再多試 4 個」最多到第幾輪
 KEEP_DAYS = 14            # 候選資料夾留幾天
 
