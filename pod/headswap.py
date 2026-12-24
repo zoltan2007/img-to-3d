@@ -27,10 +27,16 @@ WIDER = 1.2                 # 一列比目前最窄的寬這麼多倍 = 到肩�
 PAD = 0.08                  # 裁好以後四周的透明邊（長邊的比例）
 MIN_PX = 96                 # 頭在照片裡短邊小於這麼多像素 → 太小，不做
 VIEW_IOU = 0.80             # 頭的輪廓對照片至少要這麼像，不然位置不能相信
-BODY_IOU = 0.50
+BODY_REACH = (60, 45)       # 身體的照片最多斜幾度（方位角、仰角）
+HEAD_REACH = (45, 30)       # 頭是照著照片生成的，轉不了太多；放太寬的話一根棍子從側面看也像一顆頭
+BODY_IOU = 0.70                 # 第九輪從 0.50 提高：角度找得比較廣以後，不相干的模型也湊得到 0.6–0.8；對的都在 0.95 以上
 CUT = 0.05                  # 從新的頭的底部往上多少（× 頭高）切
+MELT = (0.11, 0.18)         # 漸變接合：切口往上多高（× 頭高），照下巴的位置決定
 SLAB = 0.12                 # 切口下面多厚的範圍要清掉舊頭髮的髮尾（× 頭高）
 MAX_SLIDE = 0.6             # 脖子對脖子最多移動多少（× 頭高）；超過就是找錯東西
+FAIR_H = 0.05               # 接縫上下多少（× 頭高）要撫平
+FAIR_ROUNDS = 40
+NECK_OVER = 0.15            # 脖子截面平均重疊到這麼多才相信（粗的身體常常連著頭髮、領子，不會很高）
 CRUMB = 2e-5                # 小於整件這個比例的碎屑丟掉
 FACE_R = 0.38               # 留精修前那張臉的範圍（半徑 = 幾倍框寬）
 BLEND_GAP = 0.02            # 精修前後的表面離這麼近才當成同一塊（× 頭的最長邊）
@@ -101,7 +107,7 @@ def _far(core, lab, keep, k):
 
 # ───────────────────────── 相機 ─────────────────────────
 
-def camera(mesh, rgba, view=None, min_iou=BODY_IOU, what="模型"):
+def camera(mesh, rgba, view=None, min_iou=BODY_IOU, what="模型", reach=None):
     """模型座標 → 照片座標。回傳 {"A": 3×3, "t": 3, "az", "el", "iou"}：q = p @ A.T + t；A 是旋轉 × 縮放（行列式是正的）。"""
     try:
         fr = score.photo_frame(rgba)
@@ -109,7 +115,9 @@ def camera(mesh, rgba, view=None, min_iou=BODY_IOU, what="模型"):
         raise SwapError("去背圖是空的。")
     full = np.asarray(mesh.vertices, dtype=np.float64)
     v, f = score._light(full, np.asarray(mesh.faces, dtype=np.int64), score.LIGHT_FACES)
-    vs = score.view_search(fr["P"], v, f, view)
+    reach = reach or (HEAD_REACH if what == "頭" else BODY_REACH)
+    view = 0.0 if view is None else float(view)             # 能換頭的模型都是正面朝照片；不限制的話輪廓分不出前後
+    vs = score.view_search(fr["P"], v, f, view, reach=reach)
     if vs["tf"] is None or vs["iou"] < min_iou:
         raise SwapError("%s的輪廓跟照片對不起來（%.0f%%），沒辦法知道頭要放在哪裡。" % (what, 100 * vs["iou"]))
     n = fr["n"]
@@ -179,6 +187,49 @@ def _depth(v, f, lo, n):
 
 # ───────────────────────── 對位 ─────────────────────────
 
+def _loops(v, f, y):
+    """高度 y 的截面：[(N,2) 的 xz 折線]。"""
+    import trimesh
+    sec = trimesh.Trimesh(v, f, process=False).section(plane_origin=[0, float(y), 0], plane_normal=[0, 1, 0])
+    return [] if sec is None else [q[:, [0, 2]] for q in sec.discrete]
+
+
+def _slide(bv, bf, hv, hf, y0, hh, at=(0.02, 0.05, 0.08, 0.11)):
+    """第九輪：新的脖子前後移多少，跟身體的截面重疊最多（四個高度一起看；左右只看脖子那麼寬，肩膀不算）。
+    以前只比中心和粗細，兩個答案差不多好的時候會跳來跳去。回傳 (移動量, 平均重疊 0–1)。"""
+    import cv2
+
+    def area(p):
+        return abs(np.dot(p[:-1, 0], p[1:, 1]) - np.dot(p[1:, 0], p[:-1, 1])) / 2.0
+    reach, cell, total, used = MAX_SLIDE * hh, 0.003 * hh, None, 0
+    steps = int(reach / cell)
+    for t in at:
+        neck = max(_loops(hv, hf, y0 + t * hh), key=area, default=None)
+        if neck is None or area(neck) < 2e-3 * hh * hh:
+            continue
+        lo, w = neck.min(0), np.ptp(neck, axis=0)
+        lo = np.array([lo[0] - 0.05 * w[0], lo[1] - reach])
+        size = (int(1.1 * w[0] / cell) + 2, int((w[1] + 2 * reach) / cell) + 2)
+
+        def fill(ps):
+            m = np.zeros((size[1], size[0]), np.uint8)
+            for p in ps:
+                one = np.zeros_like(m)
+                cv2.fillPoly(one, [np.round((p - lo) / cell).astype(np.int32)], 1)
+                m |= one
+            return m.astype(bool)
+        a, b = fill([neck]), fill(_loops(bv, bf, y0 + t * hh))
+        curve = np.array([(np.roll(a, k, 0) & b).sum() / max(1, (np.roll(a, k, 0) | b).sum())
+                          for k in range(-steps + 1, steps)])
+        total, used = curve if total is None else total + curve, used + 1
+    if not used:
+        return 0.0, 0.0
+    total = total / used
+    near = np.abs(np.arange(-steps + 1, steps)) / steps            # 差不多好就選移動少的
+    k = int(np.argmax(total - 0.02 * near))
+    return float((k - steps + 1) * cell), float(total[k])
+
+
 def place(bv, bf, hv, hf, log=print):
     """bv、hv：照片座標的頂點（頭的 z 還是任意的）。回傳頭要往前移多少 z。
     先讓臉的深度跟舊的臉差不多，再把脖子的截面對到身體的脖子。"""
@@ -190,6 +241,10 @@ def place(bv, bf, hv, hf, log=print):
         raise SwapError("新的頭跟身體上原本的頭沒有疊在一起，對不到位置。")
     dz = float(np.median(b[ok] - a[ok]))
     hlo, hh = hv[:, 1].min(), np.ptp(hv[:, 1])
+    mv, over = _slide(bv, bf, hv + [0, 0, dz], hf, hlo, hh)
+    if over >= NECK_OVER:
+        log("頭單獨重做：臉的深度移 %.0f px，脖子再移 %.0f px（截面重疊 %.2f）" % (dz, mv, over))
+        return dz + mv
     moves = []
     for f in (0.02, 0.05, 0.08):
         y = hlo + f * hh
@@ -213,8 +268,62 @@ def place(bv, bf, hv, hf, log=print):
 
 # ───────────────────────── 接合 ─────────────────────────
 
-def join(body, head, face, log=print):
-    """body、head：manifold3d 實體（照片座標）。face：舊的臉上的一點。回傳 (實體, 資訊)。"""
+def melt(old, head, cut, tall, hh):
+    """第九輪：切口往上 tall 這一段，截面從舊的（底）慢慢變成新的（頂），長頭髮、領子、脖子才不會在切口錯開一階。
+    每一層的截面變成 2D 距離場再混合：靠得近的兩個輪廓會平順地移過去；離太遠、對不上的各自收尖。回傳 manifold3d 實體。"""
+    import cv2
+    from scipy import ndimage as nd
+    from skimage import measure
+    cell, dy = hh / 320.0, hh / 300.0
+    ys = np.arange(cut - 3 * dy, cut + tall + 3.5 * dy, dy)
+    import manifold3d as m3
+    pair = []
+    for s in (old, head):
+        g = s.to_mesh()
+        v, f = np.asarray(g.vert_properties, dtype=np.float64)[:, :3], np.asarray(g.tri_verts)
+        k = v[f][:, :, 1]
+        f = f[(k.max(1) > ys[0] - dy) & (k.min(1) < ys[-1] + dy)]
+        pair.append([_loops(v, f, float(np.clip(y, v[:, 1].min() + 1e-3 * hh, v[:, 1].max() - 1e-3 * hh))) for y in ys])
+    pts = np.vstack([p for loops in pair for ps in loops for p in ps])
+    lo = pts.min(0) - 6 * cell
+    size = np.ceil((pts.max(0) - lo) / cell).astype(int) + 7
+    if size.max() > 1600:
+        raise SwapError("接縫太寬。")
+
+    def field(loops):
+        out = np.empty((len(ys), size[1], size[0]), np.float32)
+        for i, ps in enumerate(loops):
+            m = np.zeros((2 * size[1], 2 * size[0]), np.uint8)
+            if ps:
+                cv2.fillPoly(m, [np.round(((p - lo) / cell * 2 - 0.5) * 16).astype(np.int32) for p in ps], 1, shift=4)
+            if not m.any():
+                out[i] = 1e3
+                continue
+            d = cv2.distanceTransform(1 - m, cv2.DIST_L2, 5) - cv2.distanceTransform(m, cv2.DIST_L2, 5)
+            out[i] = cv2.resize(d, (int(size[0]), int(size[1])), interpolation=cv2.INTER_AREA) * (cell / 2)
+        return out
+    a, b = field(pair[0]), field(pair[1])
+    t = np.clip((ys - cut) / tall, 0, 1)
+    t = (t * t * (3 - 2 * t)).astype(np.float32)[:, None, None]
+    end = lambda q: hh * (0.04 * q + 0.3 * q ** 4)
+    d = np.minimum((1 - t) * a + t * b, np.minimum(a + end(t), b + end(1 - t)))
+    d = nd.gaussian_filter(d, (0.8, 0.8, 0.8), mode="nearest")
+    d = np.pad(d, 1, constant_values=float(cell))
+    v, f, _n, _q = measure.marching_cubes(d.astype(np.float32), 0.0)
+    v -= 1
+    p = np.c_[lo[0] + (v[:, 2] + 0.5) * cell, ys[0] + v[:, 0] * dy, lo[1] + (v[:, 1] + 0.5) * cell]
+    try:
+        r = solid(p, f, "接縫")
+    except SwapError:
+        r = solid(p, f[:, ::-1], "接縫")
+    ps = r.decompose()
+    big = 1e-3 * max(q.volume() for q in ps)
+    return m3.Manifold.batch_boolean([q for q in ps if q.volume() > big], m3.OpType.Add)
+
+
+def join(body, head, face, log=print, chin=None):
+    """body、head：manifold3d 實體（照片座標）。face：舊的臉上的一點；chin：下巴的高度（給了就用漸變的接法 melt）。
+    回傳 (實體, 資訊)。"""
     import manifold3d as m3
     from scipy.spatial import cKDTree
     add = m3.OpType.Add
@@ -241,6 +350,13 @@ def join(body, head, face, log=print):
     if old.volume() > 6 * head.volume():
         raise SwapError("切下來的那一塊比頭大太多（大概連到旁邊的東西了），不敢切。")
     keep = [p for i, p in enumerate(parts) if i != k]
+    mid = None
+    if chin is not None:
+        tall = float(np.clip(chin - cut, MELT[0] * s[1], MELT[1] * s[1]))
+        try:
+            mid = melt(old, head, cut, tall, float(s[1]))
+        except Exception as e:   # noqa: BLE001 — 漸變做不出來就用原本的接法
+            log("頭單獨重做：漸變接合沒做（%r），改用原本的接法" % e)
     # 舊頭髮垂到切口下面的髮尾：切口下一層薄片裡、脖子外面、碰不到薄片底部的，刪掉
     nh = hv[hv[:, 1] < lo[1] + 0.06 * s[1]]
     nc = (nh.min(0) + nh.max(0)) / 2.0
@@ -249,7 +365,11 @@ def join(body, head, face, log=print):
     shi[1], slo[1] = cut, cut - SLAB * s[1]
     cyl = m3.Manifold.cylinder(float(shi[1] - slo[1]) * 1.02, nr, nr, 64).rotate([-90, 0, 0]).translate(
         [float(nc[0]), float(slo[1] - 0.01 * (shi[1] - slo[1])), float(nc[2])])
-    zone, rest = rest.split(_box(slo, shi) - cyl)
+    if mid is not None:                                    # 舊頭髮會接到新的，不用刪髮尾；頭只要漸變那段以上的
+        whole = head
+        head = m3.Manifold.batch_boolean([head ^ _box([lo[0] - 9, cut + tall, lo[2] - 9], hi + 9), mid], add)
+        shi[1] = slo[1] + 1e-6 * s[1]
+    zone, rest = rest.split(_box(slo, shi) - cyl) if mid is None else (m3.Manifold(), rest)
     tree, eps, back, gone = cKDTree(foot), 1e-3 * s[1], [], 0
     for p in zone.decompose():
         pv = verts(p)
@@ -265,11 +385,14 @@ def join(body, head, face, log=print):
     # 新的頭一定要跟身體是同一塊
     tip = hv[hv[:, 1].argmax()]
     on = [i for i, p in enumerate(ps) if cKDTree(verts(p)).query(tip)[0] < 1e-2 * s[1]]
+    if mid is not None and (not on or ps[on[0]].volume() < 1.5 * head.volume()):
+        log("頭單獨重做：漸變接合斷掉了，改用原本的接法")
+        return join(body, whole, face, log)
     if not on or ps[on[0]].volume() < 1.5 * head.volume():
         raise SwapError("新的頭沒有碰到身體，接不起來（脖子對不到）。")
     out = m3.Manifold.batch_boolean(ps, add)
     info = {"pieces": len(ps), "tips": gone, "old_ratio": round(old.volume() / head.volume(), 2),
-            "neck_px": round(nr / 0.6, 1)}
+            "neck_px": round(nr / 0.6, 1), "melt": None if mid is None else round(tall / float(s[1]), 3)}
     log("頭單獨重做：接好了 %s" % info)
     return out, info
 
@@ -353,6 +476,76 @@ def band(joined, hv, log=print):
     return out
 
 
+def fair(joined, hv, log=print, at=CUT):
+    """第九輪：接縫那一小圈撫平（切口的毛邊、斜坡的邊）。離接縫越遠動得越少，臉和身體不動；翻面的退回去。"""
+    import scipy.sparse as sp
+    import trimesh
+    lo, s = hv.min(0), np.ptp(hv, axis=0)
+    nh = hv[hv[:, 1] < lo[1] + 0.06 * s[1]]
+    nc, W = (nh.min(0) + nh.max(0)) / 2.0, float(np.ptp(nh[:, 0]))
+    g = joined.to_mesh()
+    m = trimesh.Trimesh(np.asarray(g.vert_properties, dtype=np.float64)[:, :3], np.asarray(g.tri_verts), process=False)
+    y0 = lo[1] + at * s[1]
+    for _ in range(2):                                     # 布林運算留下的長三角形先切小，才撫得平
+        v, f = np.asarray(m.vertices), np.asarray(m.faces)
+        big = np.linalg.norm(v[f] - v[f][:, [1, 2, 0]], axis=2).max(1) > 0.012 * s[1]
+        c = v[f].mean(1)
+        big &= (np.abs(c[:, 1] - y0) < FAIR_H * s[1]) & (np.hypot(c[:, 0] - nc[0], c[:, 2] - nc[2]) < 1.1 * W)
+        if not big.any():
+            break
+        m = _split_edges(v, f, big)
+    v0, f = np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces)
+    up = 1 - np.abs(v0[:, 1] - y0) / (FAIR_H * s[1])
+    out = (1.05 * W - np.hypot(v0[:, 0] - nc[0], v0[:, 2] - nc[2])) / (0.25 * W)
+    w = np.clip(up, 0, 1) * np.clip(out, 0, 1)
+    w = np.clip(w * 2, 0, 1)[:, None]
+    if not (w > 0).any():
+        return joined
+    E, n = m.edges_unique, len(v0)
+    A = sp.coo_matrix((np.ones(2 * len(E)), (np.r_[E[:, 0], E[:, 1]], np.r_[E[:, 1], E[:, 0]])), (n, n)).tocsr()
+    deg = np.maximum(1, np.asarray(A.sum(1)))
+    v = v0.copy()
+    for _ in range(FAIR_ROUNDS):                           # Taubin：先縮再放，不會整圈變細
+        v = v + 0.55 * w * (A @ v / deg - v)
+        v = v - 0.50 * w * (A @ v / deg - v)
+    try:
+        r = solid(v, f, "接縫")
+    except SwapError:
+        return joined
+    big = CRUMB * joined.volume()
+    if len([p for p in r.decompose() if p.volume() > big]) != len([p for p in joined.decompose() if p.volume() > big]):
+        return joined
+    log("頭單獨重做：接縫撫平（%d 個點）" % int((w > 0).sum()))
+    return r
+
+
+def _split_edges(v, f, pick):
+    """選到的三角形每一邊都從中間切開（隔壁的也跟著切，才不會裂開）。回傳 trimesh。"""
+    import trimesh
+    e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    u, inv = np.unique(e, axis=0, return_inverse=True)
+    inv = inv.reshape(3, -1).T                             # 每個面三條邊的編號
+    cut = np.zeros(len(u), bool)
+    cut[inv[pick].ravel()] = True
+    mid = np.full(len(u), -1)
+    mid[cut] = len(v) + np.arange(cut.sum())
+    V = np.vstack([v, v[u[cut]].mean(1)])
+    k = mid[inv]
+    n = (k >= 0).sum(1)
+    out = [f[n == 0]]
+    a, b, c = f[:, 0], f[:, 1], f[:, 2]
+    s = n == 3
+    out += [np.c_[a, k[:, 0], k[:, 2]][s], np.c_[k[:, 0], b, k[:, 1]][s], np.c_[k[:, 2], k[:, 1], c][s], k[s]]
+    for r in range(3):
+        x, y, z = f[:, r], f[:, (r + 1) % 3], f[:, (r + 2) % 3]
+        p, q, t = k[:, r], k[:, (r + 1) % 3], k[:, (r + 2) % 3]
+        s = (n == 1) & (p >= 0)
+        out += [np.c_[x, p, z][s], np.c_[p, y, z][s]]
+        s = (n == 2) & (t < 0)
+        out += [np.c_[p, y, q][s], np.c_[x, p, q][s], np.c_[x, q, z][s]]
+    return trimesh.Trimesh(V, np.vstack(out), process=False)
+
+
 # ───────────────────────── 頭髮用精修過的、臉用精修前的 ─────────────────────────
 
 def align(moving, fixed, n=40000):
@@ -426,8 +619,9 @@ def blend(raw, refined, cam, box, log=print):
 
 # ───────────────────────── 全部 ─────────────────────────
 
-def swap(body, cb, head, ch, off, face_px, log=print):
-    """body、head：trimesh；cb、ch：各自的相機（camera 的結果）；off：crop 的左上角；face_px：臉的中心在整張照片上的位置。
+def swap(body, cb, head, ch, off, face_px, log=print, chin_px=None):
+    """body、head：trimesh；cb、ch：各自的相機（camera 的結果）；off：crop 的左上角；face_px：臉的中心在整張照片上的位置；
+    chin_px：下巴（臉的框的下緣）的 y。
     回傳 (接好的 trimesh（身體模型的座標）, 資訊)。資訊的 face = 新的臉上的一點（身體模型的座標）。"""
     import trimesh
     bv = to_photo(body.vertices, cb)
@@ -443,11 +637,23 @@ def swap(body, cb, head, ch, off, face_px, log=print):
     face = front(bv, bf)
     if face is None:
         raise SwapError("照片上臉的位置，模型上沒有東西。")
-    out, info = join(solid(bv, bf, "身體"), solid(hv, hf, "頭"), face, log)
+    sb, sh = solid(bv, bf, "身體"), solid(hv, hf, "頭")
+    out, info = join(sb, sh, face, log)
+    if chin_px is not None and not info["tips"]:           # 長頭髮、領子一路往下連：漸變接才不會錯開一階
+        try:                                               # 有髮尾 = 短髮垂在脖子旁邊：漸變會把舊的髮尾留成一圈疙瘩
+            out, info = join(sb, sh, face, log, -float(chin_px))
+        except SwapError as e:
+            log("頭單獨重做：漸變接合不行（%s），用原本的接法" % e)
     try:
-        out = band(out, hv, log)
+        out = band(out, hv, log) if info["melt"] is None else out
     except Exception as e:   # noqa: BLE001 — 斜坡只是好看，做不出來就算了
         log("頭單獨重做：後頸的斜坡沒做（%r）" % e)
+    try:
+        out = fair(out, hv, log)
+        if info["melt"]:
+            out = fair(out, hv, log, CUT + info["melt"])
+    except Exception as e:   # noqa: BLE001
+        log("頭單獨重做：接縫沒有撫平（%r）" % e)
     g = out.to_mesh()
     m = trimesh.Trimesh(to_model(np.asarray(g.vert_properties)[:, :3], cb), np.asarray(g.tri_verts), process=False)
     if not m.is_watertight:

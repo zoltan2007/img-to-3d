@@ -70,7 +70,7 @@ REFINER_ON = False
 # us_*：臉多試幾次（第七輪）每一段：取樣一次、完整解碼（2026-12-22 在 RTX 3090 上量的）、先看頭＋粗的整體、整理（這兩個還是估的）
 GUESS = {"load": 47, "cand": 43, "fine": 45, "finer": 100, "ultra": 540,
          "us_sample": 345, "us_decode": 60, "us_prev": 20, "us_post": 150,
-         "head_cand": 75, "head_join": 120, "head_fine": 660}      # 第八輪：頭單獨重做（一個頭、接回去＋存檔、頭髮精修；都還是估的）
+         "head_cand": 105, "head_join": 70, "head_fine": 660}      # 頭單獨重做（一個頭、接回去＋存檔：RTX 3090 實測；頭髮精修是估的）
 MAX_ROUNDS_TOTAL = 6      # 「再多試 4 個」最多到第幾輪
 KEEP_DAYS = 14            # 候選資料夾留幾天
 

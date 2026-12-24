@@ -107,9 +107,30 @@ def _agree(found, alpha):
     return None if best is None else tuple(int(round(t)) for t in best)
 
 
+_REAL = {"obj": None, "tried": False}
+REAL_CASCADE = "haarcascade_frontalface_alt.xml"       # OpenCV 自己帶的；真人、貓、豹都找得到（第九輪，12 張圖試的）
+
+
+def _real_cascade():
+    if not _REAL["tried"]:
+        _REAL["tried"] = True
+        try:
+            import cv2
+            c = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, REAL_CASCADE))
+            _REAL["obj"] = None if c.empty() else c
+        except Exception as e:   # noqa: BLE001 — 這版 OpenCV 沒帶就只找動漫臉
+            _log("沒有找真人臉的分類器：%r" % e)
+    return _REAL["obj"]
+
+
 def detect(rgba):
-    """去背圖上的臉 (x, y, w, h)（原圖的像素）；找不到、沒有分類器、出錯 → None。0.3–0.8 秒。"""
-    clf = _cascade()
+    """去背圖上的臉 (x, y, w, h)（原圖的像素）；找不到、沒有分類器、出錯 → None。約 1 秒。
+    動漫臉和真人臉各找一次；兩個都找到、位置不一樣 → 用比較上面的（身上的花紋、皺褶常被當成臉）。"""
+    both = [b for b in (_detect(rgba, _cascade()), _detect(rgba, _real_cascade())) if b]
+    return min(both, key=lambda b: b[1]) if both else None
+
+
+def _detect(rgba, clf):
     if clf is None:
         return None
     try:

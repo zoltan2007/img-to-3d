@@ -1,7 +1,7 @@
 # img-to-3d round 8: 「頭單獨重做」 (the head as an object of its own, joined back)
 
-Status 2026-12-24: implemented on branch `dev`; geometry checked on the real files of one figure (CPU); page flow checked in
-`--fake` mode. **The whole flow has not run on a GPU yet.**
+Status 2026-12-24: implemented on branch `dev`; the whole flow ran on an RTX 3090 with two figures (4 heads, about 8 minutes,
+watertight). Round 9 added a gradual join for long hair and collars (`melt`); see `docs/gpu-results-round9.md`.
 
 ## Why
 

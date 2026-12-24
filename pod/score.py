@@ -31,9 +31,16 @@ TOL_PX = 2                    # 容許邊界誤差（px）
 # TripoSG 在 az 15、el 20（它把燈架丟了，所以輪廓本來就不像）→ 維持 0。TRELLIS.2 還沒量 → None。
 VIEW_PRIOR = {"hunyuan21": 0.0, "hunyuan2mv": 0.0, "triposg": 0.0, "trellis2": None}
 ELEVATIONS = (0, 10, 20)
-WIDE_BELOW = 0.55             # 照方向找的最好結果低於這個 → 360° 再找一次
+# 照方向找的最好結果低於這個 → 360° 再找一次。第九輪從 0.55 改成 0.92：斜拍的椅子，模型是轉正的、形狀也對，
+# 只在正面 ±15° 找卻停在 0.57（多 3 秒，但自動挑模型、換頭都靠這個方向）
+WIDE_BELOW = 0.92
+WIDE_ELEVATIONS = (0, 10, 20, 30, 45, 60)      # 從上面往下拍的（杯子、桌上的鞋子）
+BACK_BELOW = 0.55
+FRONT_HALF = 80               # 前面這半邊：離正面最多幾度
+WIDE_TOP = 4                  # 粗找的前幾名各自細找
+REFINE_STEPS = (8, 4, 2)      # 細找：方位角、仰角每次移幾度
 LIGHT_FACES = 60000           # 算分用的網格最多幾面（先簡化）
-WIDE_FACES = 20000            # 360° 粗找用的網格
+WIDE_FACES = 8000             # 粗找用的網格
 WIDE_SIZE = 128
 EDGE_SIZE = 384
 # 權重／門檻：prefs.json 的 "score" 可以改。w_detail（邊緣吻合）0：實驗 E2 證明它跟眼睛一致才打開；
@@ -212,6 +219,26 @@ def _local(P, v, f, az0, n):
     return best
 
 
+def _climb(P, v, f, az, el, n, steps, ok=lambda a, e: True):
+    """從 (az, el) 開始，往四個方向試、好就移過去，步子越來越小；ok(az, el) 不准的方向不去。回傳跟 _local 一樣的東西。"""
+    q, tf, raw = _pose(P, v, f, az, el, n)
+    best, seen = (q, az % 360, el, tf, raw), {(az % 360, el)}
+    for st in steps:
+        for _ in range(6):
+            was = best
+            for da, de in ((st, 0), (-st, 0), (0, st), (0, -st)):
+                a, e = (was[1] + da) % 360, min(85, max(-30, was[2] + de))
+                if (a, e) in seen or not ok(a, e):
+                    continue
+                seen.add((a, e))
+                q, tf, raw = _pose(P, v, f, a, e, n)
+                if q > best[0]:
+                    best = (q, a, e, tf, raw)
+            if best is was:
+                break
+    return best
+
+
 def _light(v, f, faces):
     if len(f) <= faces:
         return v, f
@@ -227,8 +254,8 @@ def _light(v, f, faces):
         return v, f
 
 
-def view_search(P, v, f, prior, wide=False):
-    """找最像照片的方向。回傳 {"az", "el", "tf", "iou", "missing", "extra", "searched", "R"}。"""
+def view_search(P, v, f, prior, wide=False, reach=None):
+    """找最像照片的方向。reach=(方位角離 prior 最多幾度, 仰角最多幾度)：知道不可能轉太多的時候（換頭）用。回傳 {"az", "el", "tf", "iou", "missing", "extra", "searched", "R"}。"""
     import cv2
     n = P.shape[0]
     searched = False
@@ -237,15 +264,42 @@ def view_search(P, v, f, prior, wide=False):
         searched = True
         vw, fw = _light(v, f, WIDE_FACES)
         Pw = cv2.resize(P.astype(np.uint8) * 255, (WIDE_SIZE, WIDE_SIZE), interpolation=cv2.INTER_AREA) > 127
-        top = (-1.0, 0.0)
-        for el in ELEVATIONS:
+        # 從正後方看，輪廓剛好左右相反，光看輪廓會前後搞混 → 知道正面在哪就只找前面這半邊；真的很不像才 360°
+        half = prior is not None and not wide and best is not None and best[0] >= BACK_BELOW
+        span = reach[0] if reach and prior is not None else FRONT_HALF if half else 180
+        high = reach[1] if reach else 90
+
+        def ok(a, e):
+            return (span >= 180 or abs((a - float(prior) + 180) % 360 - 180) <= span) and abs(e) <= high
+        tops = []
+        for el in WIDE_ELEVATIONS:
             for az in range(0, 360, 15):
+                if not ok(az, el):
+                    continue
                 q = _pose(Pw, vw, fw, az, el, WIDE_SIZE, scales=(1.0,), shifts=(0,))[0]
-                if q > top[0]:
-                    top = (q, float(az))
-        cand = _local(P, v, f, top[1], n)
+                tops.append((q, float(az), float(el)))
+        tops.sort(key=lambda t: -t[0])
+        picked = []
+        for t in tops:                                       # 前幾名，彼此隔 30° 以上
+            if all(min(abs(t[1] - o[1]), 360 - abs(t[1] - o[1])) >= 30 or abs(t[2] - o[2]) >= 20 for o in picked):
+                picked.append(t)
+            if len(picked) == WIDE_TOP:
+                break
+        cands = [_climb(Pw, vw, fw, az, el, WIDE_SIZE, REFINE_STEPS[:-1], ok) for _q, az, el in picked]
+        az, el = max(cands, key=lambda c: c[0])[1:3]
+        cand = _climb(P, v, f, az, el, n, REFINE_STEPS[-1:], ok)     # 原本的網格只走最後幾步（畫一次很慢）
         if best is None or cand[0] > best[0]:
             best = cand
+    else:
+        # 一格 15° 太粗：往旁邊細找（第九輪：從上面往下拍的馬克杯，角度差 15° 就少 5 分，害「自動」換掉比較好的那個）
+        vw, fw = _light(v, f, WIDE_FACES)
+        Pw = cv2.resize(P.astype(np.uint8) * 255, (WIDE_SIZE, WIDE_SIZE), interpolation=cv2.INTER_AREA) > 127
+        a0 = best[1]                       # 左右只准再轉一點點：轉太多，變寬的模型也會剛好對上
+        az, el = _climb(Pw, vw, fw, a0, best[2], WIDE_SIZE, REFINE_STEPS,
+                        lambda a, e: abs((a - a0 + 180) % 360 - 180) <= 4 and abs(e) <= (reach or (0, 60))[1])[1:3]
+        q, tf, raw = _pose(P, v, f, az, el, n)
+        if q > best[0]:
+            best = (q, az, el, tf, raw)
     q, az, el, tf, raw = best
     if tf is None:
         return {"az": az, "el": el, "tf": None, "iou": 0.0, "missing": 1.0, "extra": 0.0, "searched": searched,
@@ -254,7 +308,7 @@ def view_search(P, v, f, prior, wide=False):
     q2, tf2, _ = _pose(P, v, f, az, el, n, scales=(0.98, 1.0, 1.02), shifts=(-1, 0, 1), raw=raw, base=tf)
     R = silhouette(v, f, az, el, tf2, n)
     iou, miss, extra = tol_iou(P, R)
-    return {"az": int(round(az)) % 360, "el": int(el), "tf": [float(x) for x in tf2], "iou": iou, "missing": miss,
+    return {"az": int(round(az)) % 360, "el": int(round(el)), "tf": [float(x) for x in tf2], "iou": iou, "missing": miss,
             "extra": extra, "searched": searched, "R": R}
 
 

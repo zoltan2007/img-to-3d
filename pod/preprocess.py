@@ -27,6 +27,9 @@ import time
 import numpy as np
 from PIL import Image, ImageOps
 
+CLOSE_BELOW = 0.75           # 第九輪：主體最長邊佔照片不到這麼多 → 從原始照片裁近一點、再去背一次
+CLOSE_PAD = 0.12             # 裁近的時候四周留多少（主體最長邊的比例）
+CLOSE_KEEP = (0.80, 1.25)    # 第二次的面積跟第一次差太多 = 裁近以後看錯了，用第一次的
 UPSCALE_BELOW = 400          # 主體外框最長邊小於這個（px）才放大
 SMALL_FRAC = 0.25            # 主體外框最長邊 < 畫面最長邊的 25% → 提醒「主體太小」
 MULTI_FRAC = 0.15            # 第二大塊 ≥ 最大塊的 15% → 提醒「好像不只一個東西」
@@ -307,6 +310,33 @@ def bbox(mask):
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def closer(im, rgb, mask):
+    """第九輪：去背模型把整張照片縮到 1024 才看，主體只佔一半的話細節就少一半（手機照片通常是這樣）。
+    照第一次的結果從原始照片（還沒縮小的）裁出主體，再去背一次。回傳 (rgb, mask, info)；不需要、變差 → None。"""
+    b = bbox(mask)
+    if b is None:
+        return None
+    longest = max(b[2] - b[0], b[3] - b[1])
+    if longest >= CLOSE_BELOW * max(rgb.size):
+        return None
+    k = im.width / float(rgb.width)                         # rgb 可能是縮小過的
+    pad = CLOSE_PAD * longest
+    box = (int(max(0, b[0] - pad) * k), int(max(0, b[1] - pad) * k),
+           int(min(rgb.width, b[2] + pad) * k), int(min(rgb.height, b[3] + pad) * k))
+    big = im.convert("RGB").crop(box)
+    if max(big.size) > 2000:
+        big.thumbnail((2000, 2000))
+    a, _model, _note = cut_alpha(big)
+    was = float((mask > 127).sum()) / (longest ** 2)
+    unit = longest * k * big.width / float(box[2] - box[0])     # 主體最長邊在新圖裡是幾個像素
+    now = float((a > 127).sum()) / (unit ** 2)
+    if not CLOSE_KEEP[0] <= now / max(was, 1e-9) <= CLOSE_KEEP[1]:
+        log("裁近再去背：面積差太多（%.2f 倍），用第一次的" % (now / max(was, 1e-9)))
+        return None
+    return big, a, {"box": list(box), "from_px": int(longest), "to_px": int(round(unit)),
+                    "frac": round(longest / float(max(rgb.size)), 4)}
+
+
 def maybe_upscale(rgb, mask):
     """主體太小 → 裁出主體（留 25% 邊）→ 放大 2 或 4 倍 → 重新去背。回傳 (rgb, mask, info) 或 None。"""
     b = bbox(mask)
@@ -362,6 +392,14 @@ def raw(path, upscale=True):
         mask, model, note = cut_alpha(rgb)
     b0 = bbox(mask)
     subject_h = round((b0[3] - b0[1]) / float(rgb.size[1]), 4) if b0 else None   # 放大前、佔畫面高度的比例
+    close = None
+    if model != "原圖已去背":
+        try:
+            r = closer(im, rgb, mask)
+            if r is not None:
+                rgb, mask, close = r
+        except Exception as e:   # noqa: BLE001 — 第二次失敗就用第一次的
+            log("裁近再去背失敗，用第一次的：%r" % e)
     up = None
     if upscale and esrgan_ok() and bbox(mask) is not None:
         try:
@@ -372,8 +410,8 @@ def raw(path, upscale=True):
             note = (note + "；" if note else "") + "放大失敗，用原圖"
         if r is not None:
             rgb, mask, up = r
-    out = {"rgb": rgb, "mask": mask, "model": model, "note": note, "upscaled": up, "src_size": list(src_size),
-           "subject_h": subject_h, "secs": round(time.time() - t0, 2),
+    out = {"rgb": rgb, "mask": mask, "model": model, "note": note, "upscaled": up, "close": close,
+           "src_size": list(src_size), "subject_h": subject_h, "secs": round(time.time() - t0, 2),
            "waited": round(getattr(_WAITED, "secs", 0.0), 2)}
     _CACHE[key] = out
     while len(_CACHE) > _CACHE_MAX:
@@ -501,7 +539,7 @@ THIN_TEXT = ("有細長的東西伸得很遠（像支架、桿子），主體在
              "到『去背不理想？』打開『去掉細長的支架』。")
 
 
-def checks(rgb, mask, src_size=None, upscaled=None, measures=None, thin=0):
+def checks(rgb, mask, src_size=None, upscaled=None, measures=None, thin=0, close=None):
     """開始 3D 之前的檢查。回傳 [{"code", "text"}]（中文建議）；空的 = 沒問題。
     measures（dict）會填入原始數字：border、second_blob、subject_frac、bbox_px、src_px、blur_var、thin_reach。
     thin：已經打開「去掉細長的支架」（就不再提醒）。"""
@@ -526,7 +564,10 @@ def checks(rgb, mask, src_size=None, upscaled=None, measures=None, thin=0):
     longest = max(x1 - x0, y1 - y0)
     me["bbox_px"] = int(longest)
     me["subject_frac"] = round(longest / float(max(W, H)), 4)
-    if upscaled is None and longest < thr["small"] * max(W, H):
+    if close:                                               # 已經自動裁近：佔多少照原本的照片算，真的太小才提醒
+        me["subject_frac"] = close["frac"]
+    small = close["frac"] < thr["small"] and longest < UPSCALE_BELOW if close else longest < thr["small"] * max(W, H)
+    if upscaled is None and small:
         out.append({"code": "small", "text": "主體只佔畫面一小塊：拍近一點，或先把照片裁切到只剩主體。"})
     sw, sh = src_size or (W, H)
     me["src_px"] = int(max(sw, sh))
@@ -580,10 +621,10 @@ def apply(r, keep_largest=False, grow=0, thin=0):
     rgba = r["rgb"].copy()
     rgba.putalpha(Image.fromarray(mask.astype(np.uint8)))
     me = {}
-    ck = checks(r["rgb"], mask, r.get("src_size"), r.get("upscaled"), measures=me, thin=thin)
+    ck = checks(r["rgb"], mask, r.get("src_size"), r.get("upscaled"), measures=me, thin=thin, close=r.get("close"))
     if r.get("subject_h") is not None:
         me["subject_h"] = r["subject_h"]
-    info = {"cutout_model": r["model"], "upscaled": r.get("upscaled"), "keep_largest": bool(keep_largest),
+    info = {"cutout_model": r["model"], "upscaled": r.get("upscaled"), "close": r.get("close"), "keep_largest": bool(keep_largest),
             "grow": int(grow or 0), "checks": [c["code"] for c in ck], "measures": me, "secs": r.get("secs")}
     if r.get("waited"):
         info["waited"] = r["waited"]

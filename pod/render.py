@@ -112,6 +112,51 @@ def _camera(v, az, el, big, margin=0.06, frame=None):
     return project, c, r, R
 
 
+CREASE = 40.0       # 第九輪：相鄰兩面的夾角比這個大 = 真的稜角，不混在一起
+
+
+def corner_normals(v, f, sel=None, crease=CREASE):
+    """每個三角形三個角的法線 (len(sel), 3, 3)：同一個點旁邊、朝向差不到 crease 度的面平均（面積加權）。
+    平滑的地方看起來就是平滑的，稜角還是稜角。sel = 只算這幾個面。"""
+    import scipy.sparse as sp
+    raw = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    unit = raw / np.maximum(np.linalg.norm(raw, axis=1, keepdims=True), 1e-30)
+    sel = np.arange(len(f)) if sel is None else np.asarray(sel)
+    nf = len(f)
+    inc = sp.csr_matrix((np.ones(3 * nf, dtype=np.int8), (f.ravel(), np.repeat(np.arange(nf), 3))), shape=(len(v), nf))
+    cos, out = np.cos(np.radians(crease)), np.empty((len(sel) * 3, 3))
+    vert, own = f[sel].ravel(), np.repeat(sel, 3)
+    count = np.diff(inc.indptr)[vert]
+    step = 400_000
+    for s in range(0, len(vert), step):
+        n = count[s:s + step]
+        corner = np.repeat(np.arange(len(n)), n)
+        first = np.r_[0, np.cumsum(n)[:-1]]
+        other = inc.indices[np.repeat(inc.indptr[vert[s:s + step]] - first, n) + np.arange(len(corner))]
+        ok = np.einsum("ij,ij->i", unit[other], unit[own[s:s + step]][corner]) >= cos
+        for k in range(3):
+            out[s:s + step, k] = np.bincount(corner[ok], raw[other[ok], k], minlength=len(n))
+    ln = np.linalg.norm(out, axis=1, keepdims=True)
+    out = np.where(ln > 1e-30, out / np.maximum(ln, 1e-30), unit[own])
+    return out.reshape(-1, 3, 3)
+
+
+def shaded(mesh, crease=CREASE):
+    """給網頁預覽用的網格：帶平滑法線（稜角的點拆開）。沒有法線的 GLB，瀏覽器會把每個三角形畫成平的一塊，
+    看起來一格一格的。只用來看：點拆開了，不能拿去列印或再加工。"""
+    import trimesh
+    v, f = np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces, dtype=np.int64)
+    n = corner_normals(v, f, crease=crease).reshape(-1, 3)
+    key = np.column_stack([f.ravel(), np.round(n * 64).astype(np.int64)])
+    order = np.lexsort(key.T[::-1])
+    ks = key[order]
+    new = np.r_[True, (ks[1:] != ks[:-1]).any(1)]
+    idx = np.empty(len(key), dtype=np.int64)
+    idx[order] = np.cumsum(new) - 1
+    pick = order[new]
+    return trimesh.Trimesh(vertices=v[f.ravel()[pick]], faces=idx.reshape(-1, 3), vertex_normals=n[pick], process=False)
+
+
 def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, zoom=None, frame=None):
     """回傳 RGB 的 PIL 圖。ss = 超取樣倍數（先畫大再縮小，邊緣比較平滑）。
     extra（dict）會填入 project（投影函式）和 depth（超取樣後的深度圖），給畫線、畫點用。
@@ -137,16 +182,26 @@ def render_view(mesh, az=35.0, el=20.0, size=384, ss=2, color=None, extra=None, 
         extra.update(project=project, depth=depth, big=big, ss=ss, unit=r)
     hit = fid >= 0
     if hit.any():
-        tri = cam[f]
-        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        ff = fid[hit]
+        seen, at = np.unique(ff, return_inverse=True)
+        py, px = np.nonzero(hit)
+        cn = corner_normals(cam, f, seen)[at]            # 第九輪：平滑著色（以前每個三角形一種顏色，看起來一格一格）
+        t = sv[f[ff]]
+        qx, qy = px + 0.5, py + 0.5
+        w = np.stack([(t[:, (k + 1) % 3, 0] - qx) * (t[:, (k + 2) % 3, 1] - qy)
+                      - (t[:, (k + 1) % 3, 1] - qy) * (t[:, (k + 2) % 3, 0] - qx) for k in range(3)], axis=1)
+        w = np.clip(w / w.sum(1, keepdims=True), 0, 1)
+        n = np.einsum("ij,ijk->ik", w, cn)
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
-        n[n[:, 2] < 0] *= -1                             # 雙面打光：法線亂掉的網格也看得清楚
+        tri = cam[f[ff]]
+        flat_z = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])[:, 2]
+        n[flat_z < 0] *= -1                              # 雙面打光：法線亂掉的網格也看得清楚
         diff = np.clip(n @ LIGHT, 0, 1)
         rim = np.clip(1 - n[:, 2], 0, 1) ** 2 * 0.15
         spec = np.clip(n @ ((LIGHT + [0, 0, 1]) / np.linalg.norm(LIGHT + [0, 0, 1])), 0, 1) ** 24 * 0.25
         base = np.asarray(color if color is not None else BASE)
         shade = base[None] * (0.32 + 0.68 * diff[:, None]) + (rim + spec)[:, None]
-        img[hit] = np.clip(shade[fid[hit]], 0, 1)
+        img[hit] = np.clip(shade, 0, 1)
     im = Image.fromarray((img * 255).astype(np.uint8))
     return im.resize((size, size), Image.LANCZOS) if ss > 1 else im
 

@@ -14,6 +14,8 @@ import trimesh
 LEVELS = {"off": None, "light": (4, 0.25), "normal": (8, 0.35), "strong": (16, 0.45)}    # (平均幾次, 差多少算邊角)
 LEVEL_ZH = {"off": "不磨", "light": "輕", "normal": "中", "strong": "強"}
 DEFAULT = "normal"
+TEXTURE_DROP = 0.23      # 第九輪 23 件實測：貓的毛會少掉 28–30 % 的起伏，其他東西（含鎧甲、衣服、鞋子）都在 18 % 以下
+TEXTURE_MIN = 3.0        # 本來就很平的東西（馬克杯 1.4 度）不算有紋路
 CAP = 0.003            # 每個點最多移動：最長邊的 0.3 %
 VERTEX_ROUNDS = 12
 UNDO_ROUNDS = 10
@@ -32,8 +34,9 @@ def roughness(mesh):
     return float(np.degrees(a.mean())) if len(a) else 0.0
 
 
-def polish(mesh, level=DEFAULT):
-    """回傳 (新網格, info)。不磨、太大、算出來不對 → 原本的網格和原因。"""
+def polish(mesh, level=DEFAULT, keep_texture=False):
+    """keep_texture：磨掉太多起伏（TEXTURE_DROP）= 那是毛、紋路，不是波紋 → 不磨。
+    回傳 (新網格, info)。不磨、太大、算出來不對 → 原本的網格和原因。"""
     opt = LEVELS.get(level, LEVELS[DEFAULT])
     info = {"level": level if level in LEVELS else DEFAULT}
     if opt is None or not len(mesh.faces):
@@ -96,4 +99,6 @@ def polish(mesh, level=DEFAULT):
     move = np.linalg.norm(v - v0, axis=1)
     info.update(before=round(roughness(mesh), 2), after=round(roughness(out), 2), max_pct=round(100 * float(move.max()) / longest, 3),
                 p95_pct=round(100 * float(np.percentile(move, 95)) / longest, 3), secs=round(time.time() - t0, 1))
+    if keep_texture and info["before"] >= TEXTURE_MIN and info["after"] < (1 - TEXTURE_DROP) * info["before"]:
+        return mesh, dict(info, skipped="看起來是毛或紋路，保留原樣")
     return out, info

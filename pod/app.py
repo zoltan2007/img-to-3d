@@ -104,8 +104,8 @@ VIEWS = [
 
 # 單張圖片可選的模型（順序 = 比較時的順序）。steps／guidance = 精細模式的值
 MODEL_INFO = {
-    "triposg": {"label": "TripoSG", "choice": "TripoSG（快，預設）", "steps": 50, "guidance": 7.0,
-                "hint": "最快，大部分東西先用它。"},
+    "triposg": {"label": "TripoSG", "choice": "TripoSG（快）", "steps": 50, "guidance": 7.0,
+                "hint": "最快，草稿先用它；光滑的表面偶爾有小坑。"},
     "hunyuan21": {"label": "Hunyuan3D-2.1", "choice": "Hunyuan3D-2.1（較新、較細）", "steps": 50, "guidance": 5.0,
                   "hint": "細節比較多。第一次用要多等約 1 分鐘載入。"},
     "trellis2": {"label": "TRELLIS.2", "choice": "TRELLIS.2（最大；薄片、鏤空較好，較慢）", "steps": 12,
@@ -199,6 +199,7 @@ HEAD_REF_FACES = 600_000        # 精修過頭髮的頭
 HEAD_JOINS = 3                  # 第一個接不起來 → 最多試幾個
 HEAD_CANDS = "head-cands.jpg"
 HEAD_COMPARE = "head-compare.jpg"
+HEAD_TIP_PCT = 18.0            # 臉的框比主體長邊的這個比例小 → 提醒可以頭單獨重做（第九輪：15 % 的臉已經糊掉、22 % 還看得出來）
 HEAD_ABOUT = ("全身的照片裡臉很小，模型看不清楚，所以常常沒有五官。這裡把**照片裡的頭裁出來，當成一件單獨的東西生成**，"
               "再接回原本的身體（位置、大小照照片算，結果是封閉的，可以直接印）。原本那件會留著。\n\n"
               "做不到的：照片裡看不清楚的地方是模型猜的；很長的頭髮、拿到臉前面的手、圍巾會在脖子那裡看到接縫。")
@@ -1097,7 +1098,7 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
     if level != "off":
         t = time.time()
         try:
-            mesh, sinfo = polish.polish(mesh, level)
+            mesh, sinfo = polish.polish(mesh, level, keep_texture=level == polish.DEFAULT)
         except Exception as e:   # noqa: BLE001 — 磨不了就用沒磨過的
             log("表面磨順失敗：%r" % e)
             sinfo = {"level": level, "skipped": "失敗"}
@@ -1113,11 +1114,15 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
     if len(mesh.faces) > PREVIEW_OVER:
         try:
             light = simplify(mesh, PREVIEW_FACES)
-            light.export(os.path.join(d, "preview.glb"))
-            preview = "preview.glb"
         except Exception as e:   # noqa: BLE001 — 預覽失敗不影響成品
             log("預覽簡化失敗：%r" % e)
             light = mesh
+    try:
+        # 第九輪：每一件都存一份帶平滑法線的給網頁看（沒有法線的，瀏覽器會畫成一格一格）
+        render.shaded(light).export(os.path.join(d, "preview.glb"), include_normals=True)
+        preview = "preview.glb"
+    except Exception as e:   # noqa: BLE001
+        log("預覽存檔失敗：%r" % e)
     stages["export"] = round(time.time() - t, 2)
     t = time.time()
     rep = pp.report(pm, thin=False, build=po.get("build") or build_mm())
@@ -1152,6 +1157,13 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
             else:
                 meta["score"] = sc
     preset = (meta.get("params") or {}).get("preset")
+    if po.get("score", True) and meta.get("mode") in ("single", "text") and preset not in (None, "draft") and not meta.get("head"):
+        t = time.time()
+        ph = photo_for(d)
+        box = facepick.detect(ph) if ph is not None and not FAKE else None
+        if box:                                              # 臉太小 → 說明裡提醒可以把頭單獨重做
+            meta["face_seen"] = {"box": [int(b) for b in box], "pct": round(facepick.box_pct(ph, box) or 0, 1)}
+        stages["face"] = round(time.time() - t, 2)
     if po.get("detail", preset not in (None, "draft")) and po.get("render", True):
         t = time.time()
         try:
@@ -1164,7 +1176,7 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
     x, y, z = pm.extents
     meta["result"] = {
         "secs": round(secs, 1), "faces": int(len(mesh.faces)), "faces_raw": extra.get("faces_raw"),
-        "faces_preview": int(len(light.faces)) if preview else None,
+        "faces_preview": int(len(light.faces)) if preview and light is not mesh else None,
         "watertight": bool(pm.is_watertight), "size_mm": [round(float(x), 1), round(float(y), 1), round(float(z), 1)],
         "print": rep,
     }
@@ -1301,6 +1313,10 @@ def result_md(meta, done=True):
         lines.append(s)
     if scoring.ok(meta.get("score")):
         lines.append("- %s%s" % (scoring.line(meta["score"]), scoring.EXPLAIN))
+    seen = meta.get("face_seen") or {}
+    if 0 < seen.get("pct", 0) < HEAD_TIP_PCT and not meta.get("head"):
+        lines.append("- **臉在照片裡只佔 %.0f %%**，模型看不清楚，五官通常會糊掉 → 下面「頭單獨重做」可以把頭另外做清楚，"
+                     "臉已經先幫你框好" % seen["pct"])
     if r.get("res"):
         lines.append("- 解析度：%d" % r["res"])
     sm = meta.get("polish") or {}
@@ -1461,6 +1477,58 @@ def resolve_model(model):
     return _AUTO_CACHE["v"]
 
 
+def auto_second(model, was, meta, image_path, rgba, pinfo, preset, faces, seed, remesh, po, progress):
+    """「自動」第一個不夠像：用另一個模型再做一次。兩件都留在作品庫、同一組，比較不像的標成候選。
+    回傳 (預覽, 檔案, 說明, meta, 一句話)；第二個沒有比較好 → 前四個是 None；失敗 → None（第一個照樣有）。"""
+    a = meta["score"]
+    log("自動：%s 的輪廓只有 %.1f 分，換 %s 再做一次" % (was, a["sil"], model))
+    d2, m2 = new_entry("single", model)
+    m2.update(group=meta["id"], prep=pinfo)
+    store_input(image_path, d2, rgba)
+    try:
+        out = generate_one(model, d2, m2, rgba, auto_params(model, preset, faces, seed, remesh), po,
+                           lambda f, desc="": progress(0.6 + 0.4 * float(f), desc="換 %s 再試　%s" % (_label(model), desc)))
+    except Exception as e:   # noqa: BLE001 — 第一個已經做好了，不要因為第二個失敗就整件失敗
+        log("自動：第二個模型失敗，用第一個：%r" % e)
+        return None
+    b = m2.get("score") or {}
+    better = scoring.better(b, a) > 0
+    lose = meta if better else m2
+    for m, d in ((meta, store.entry_dir(OUT_DIR, meta["id"])), (m2, d2)):
+        m["group"] = meta["id"]
+        m["candidate"] = m is lose
+        store.write_meta(d, m)
+    note = "第一個（%s）的輪廓只有 %.0f 分，所以又用 %s 做了一次（%.0f 分）→ 留 **%s**；另一個在作品庫「候選」" % (
+        _label(was), a["sil"], _label(model), b.get("sil") or 0, _label(model if better else was))
+    return tuple(out) + (m2, note) if better else (None, None, None, None, note)
+
+
+AUTO_NO_RATING = "還沒有評分"          # store.preferred_model 沒有評分可以參考時，理由的開頭
+AUTO_RETRY = 95.0                       # 「自動」做完，輪廓分數低於這個 → 另一個模型也做一次、留比較像的
+
+
+def auto_by_picture(why):
+    """「自動」現在是不是我們決定（還沒有評分可以參考、兩個模型都有）。"""
+    return why.startswith(AUTO_NO_RATING) and "triposg" in AVAILABLE and "hunyuan21" in AVAILABLE
+
+
+def auto_first(model, why, preset):
+    """沒有評分可以參考時先用哪個。第九輪 14 張圖實測：Hunyuan3D-2.1 的表面比較滑順、臉比較像、站得正（TripoSG 的馬克杯
+    分數高，表面卻有小坑、整個是歪的）；草稿要快，照舊 TripoSG。回傳 (模型, 理由)。"""
+    if preset == "draft" or not auto_by_picture(why):
+        return model, why
+    return "hunyuan21", "表面比較滑順、臉比較像"
+
+
+def auto_other(model, meta, preset):
+    """「自動」做完一個：輪廓不夠像 → 回傳另一個可以試的模型；夠像、草稿、沒有分數 → None。"""
+    sil = (meta.get("score") or {}).get("sil")
+    other = {"triposg": "hunyuan21", "hunyuan21": "triposg"}.get(model)
+    if preset == "draft" or sil is None or sil >= AUTO_RETRY or other not in AVAILABLE:
+        return None
+    return other
+
+
 def auto_params(model, preset, faces, seed, remesh=True):
     """「自動」不看進階設定：步數、guidance、網格解析度、TRELLIS.2 解析度都用該模型、該品質的建議值。"""
     info = MODEL_INFO[model]
@@ -1500,6 +1568,7 @@ def generate_single(image_path, model, faces, longest_mm, steps, guidance, octre
     auto = model == AUTO
     model, why = resolve_model(model)
     if auto:
+        model, why = auto_first(model, why, preset)
         log("自動選模型：%s（%s）" % (model, why))
     seed = pick_seed(seed, random_seed)
     title = "%s %s" % (_label(model), PRESET_LABEL.get(preset, ""))
@@ -1521,7 +1590,14 @@ def generate_single(image_path, model, faces, longest_mm, steps, guidance, octre
                 store_input(image_path, d, rgba)
                 meta["prep"] = pinfo
                 p = params(seed)
-                view, files, info = generate_one(model, d, meta, rgba, p, po, progress)
+                first = (lambda f, desc="": progress(float(f) * 0.6, desc=desc)) if auto and preset != "draft" else progress
+                view, files, info = generate_one(model, d, meta, rgba, p, po, first)
+                other = auto_other(model, meta, preset) if auto else None
+                if other:
+                    res = auto_second(other, model, meta, image_path, rgba, pinfo, preset, faces, seed, remesh, po, progress)
+                    if res:
+                        view, files, info, meta, note = res if res[0] is not None else (view, files, info, meta, res[4])
+                        auto_md += "\n\n" + note
                 yield (view, files, info + auto_md, seed, cut, adv, _hide(), {}, _hide(), None, meta["id"],
                        _hide(), gr.update(visible=preset == "draft"), _hide())
                 note_done(t0, title, [meta["id"]])
@@ -3031,7 +3107,7 @@ def _head_make(run, index, fine, by, longest_mm, prog, t0, body=None, cb=None):
     stage(prog, 0.82, 4, "把頭接回身體")
     head = load_glb(os.path.join(rd, name))
     ch = headswap.camera(head, Image.open(os.path.join(rd, "head.png")).convert("RGBA"), None, headswap.VIEW_IOU, "頭")
-    mesh, info = headswap.swap(body, cb, head, ch, run["off"], (x + w / 2.0, y + h / 2.0), log)
+    mesh, info = headswap.swap(body, cb, head, ch, run["off"], (x + w / 2.0, y + h / 2.0), log, y + h)
     po = dict(meta.get("print_opts") or {})
     longest = float(longest_mm or po.get("longest_mm", 80))
     nd, nmeta = new_entry(meta.get("mode") or "single", meta.get("model"), meta.get("group") or gid)
@@ -3998,6 +4074,9 @@ def t2i_to_3d(state, sel, model, faces, longest_mm, steps, guidance, octree, tre
     title = "文字 → 3D：%s %s" % (_label(model), PRESET_LABEL.get(preset, ""))
     try:
         with busy():
+            if auto:
+                model, why = auto_first(model, why, preset)
+                title = "文字 → 3D：%s %s" % (_label(model), PRESET_LABEL.get(preset, ""))
             d, meta = new_entry("text", model)
             meta["text"] = {"prompt_user": state["prompt_user"], "prompt_final": state["prompt_final"],
                             "style": state.get("style"), "t2i_model": T2I_MODEL, "t2i_seed": state["seeds"][int(sel)]}
@@ -4895,7 +4974,7 @@ def head_open(gid):
     if rgba is None:
         return gr.update(value=None), None, gr.update(), gr.update(value=None, visible=False), "這筆沒有存去背圖", ""
     face = meta.get("face") or {}
-    box = face.get("box") or facepick.detect(rgba)
+    box = face.get("box") or (meta.get("face_seen") or {}).get("box") or facepick.detect(rgba)
     pct = face.get("pct") or (facepick.box_pct(rgba, box) if box else None)
     prev, hint = head_preview(rgba, box)
     return (gr.update(value=face_photo(rgba, box)), list(box) if box else None,
@@ -6200,7 +6279,10 @@ def on_model_change(model, preset="fine"):
     i = MODEL_INFO.get(key, MODEL_INFO["triposg"])
     pr = PRESETS.get(key, {}).get(preset or "fine", {})
     hint = i["hint"]
-    if model == AUTO:
+    if model == AUTO and auto_by_picture(why):
+        hint = ("自動＝先用 **Hunyuan3D-2.1**（表面比較滑順）；做完如果輪廓不夠像（低於 %d 分），"
+                "會自動換 TripoSG 再做一次、留比較像的。草稿用比較快的 TripoSG。（自動時不看進階設定，用建議值）" % AUTO_RETRY)
+    elif model == AUTO:
         hint = "自動＝**%s**：%s。（自動時不看進階設定，用建議值）" % (i["label"], why)
     return (gr.update(value=pr.get("steps", i["steps"])), gr.update(value=i["guidance"]),
             gr.update(visible=key == "hunyuan21", value=pr.get("octree", 384)),
@@ -6253,7 +6335,9 @@ def _history_n(entries, model, preset, n=20):
 
 def plan_md(model, preset, count=1):
     """按鈕上面那一行：會做什麼、大概多久（依你之前的紀錄）。"""
-    key, _why = resolve_model(model)
+    key, why = resolve_model(model)
+    if model == AUTO:
+        key, why = auto_first(key, why, preset or "draft")
     n = max(1, int(count or 1))
     preset = preset or "draft"
     s = "會做：%s%s %s" % ("自動＝" if model == AUTO else "", _label(key), PRESET_LABEL.get(preset, preset))
@@ -6811,7 +6895,7 @@ def build_ui():
                 o_bz = gr.Number(value=256, label="高", precision=0, min_width=60)
             o_twd = gr.Number(value=0, label="代印每 cm³ 幾元（列印分析估價用；0 = 不顯示）", precision=1)
             o_smooth = gr.Radio([(polish.LEVEL_ZH[k], k) for k in polish.LEVELS], value=polish.DEFAULT, elem_id="o-smooth",
-                                label="表面磨順（之後新生成的都會套用；毛、布紋想留多一點就選「輕」）")
+                                label="表面磨順（之後新生成的都會套用；「一般」遇到毛會自動保留）")
             with gr.Row():
                 o_save = gr.Button("存設定", size="sm", variant="primary")
                 o_test = gr.Button("傳一則測試通知", size="sm")

@@ -761,6 +761,34 @@ def test_preprocess_checks_and_rescue():
     assert "✅" in prep.advice_md([], info) and "⚠️" in prep.advice_md(ck2, info)
 
 
+def test_preprocess_closer_cut():
+    """第九輪：主體只佔照片一半 → 從原始照片（不是縮小的那張）裁近再去背；佔滿的不動；裁近變差 → 用第一次的。"""
+    import preprocess as prep
+    prep.configure(fake=True, log=lambda *a: None)
+    prep._CACHE.clear()
+    p = _img(os.path.join(TMP, "far.png"), (4000, 4000), [("e", (1500, 1300, 2500, 2700), (60, 120, 220))])
+    r = prep.raw(p)
+    b = prep.bbox(r["mask"])
+    assert r["close"] and r["close"]["from_px"] in range(695, 706) and abs(r["close"]["to_px"] - 1400) < 15, r["close"]
+    assert abs((b[3] - b[1]) - 1400) < 15 and r["rgb"].size == r["mask"].shape[::-1], (b, r["rgb"].size)
+    me = {}
+    prep.checks(r["rgb"], r["mask"], r["src_size"], measures=me, close=r["close"])
+    assert abs(me["subject_frac"] - 0.35) < 0.01, me                       # 佔多少照原本的照片算
+    full = _img(os.path.join(TMP, "near.png"), (1000, 1000), [("e", (60, 60, 940, 940), (60, 120, 220))])
+    assert prep.raw(full)["close"] is None
+    was = prep.cut_alpha
+    try:                                                                    # 第二次只看到一小塊
+        prep.cut_alpha = lambda im: (np.pad(np.full((40, 40), 255, np.uint8), ((0, im.height - 40), (0, im.width - 40))), "x", "") \
+            if im.width < 2000 else was(im)
+        prep._CACHE.clear()
+        r2 = prep.raw(p)
+    finally:
+        prep.cut_alpha = was
+        prep._CACHE.clear()
+    b2 = prep.bbox(r2["mask"])
+    assert r2["close"] is None and r2["rgb"].size == (2000, 2000) and abs((b2[3] - b2[1]) - 700) < 10, (r2["close"], b2)
+
+
 def test_preprocess_upscale_and_fallbacks():
     import preprocess as prep
     prep.configure(fake=True, log=lambda *a: None)
@@ -1043,6 +1071,48 @@ def test_auto_resolves_and_records():
     assert "Hunyuan3D-2.1" in app.plan_md("auto", "draft", 4) and "× 4" in app.plan_md("auto", "draft", 4)
     hint = app.on_model_change("auto", "draft")[-1]
     assert hint.startswith("自動＝**Hunyuan3D-2.1**") and "你的評分最高" in hint, hint
+
+
+def test_auto_first_and_second_model():
+    """第九輪：沒有評分時「自動」先用 Hunyuan3D-2.1（草稿 TripoSG）；輪廓不夠像 → 換 TripoSG 再做，留比較像的；
+    第二個失敗 → 第一個照樣有。"""
+    app = _fake_app("autopic")
+    img = _img(os.path.join(TMP, "autopic.png"), (600, 600), [("e", (150, 120, 450, 500), (230, 180, 40))])
+
+    def go(preset="fine"):
+        app._AUTO_CACHE.update(t=0.0, v=None)
+        out = list(app.generate_single(img, "auto", 5000, 60, 99, 3.0, 256, "512", True, 7, False, preset, 1,
+                                       True, 0, False, 0, True, progress=_noprog))[-1]
+        return out, store.read_meta(os.path.join(app.OUT_DIR, out[10]))
+    old = app.AUTO_RETRY, app.scoring.better
+    assert "先用 **Hunyuan3D-2.1**" in app.on_model_change("auto", "fine")[-1]
+    assert "Hunyuan3D-2.1" in app.plan_md("auto", "fine", 1) and "TripoSG" in app.plan_md("auto", "draft", 1)
+    try:
+        app.AUTO_RETRY = 0.0
+        out, m = go()
+        assert m["model"] == "hunyuan21" and "滑順" in out[2] and not m.get("candidate"), m["model"]
+        app.AUTO_RETRY = 101.0                                 # 一定不夠像
+        n = len(store.list_entries(app.OUT_DIR))
+        assert go("draft")[1]["model"] == "triposg" and len(store.list_entries(app.OUT_DIR)) == n + 1, "草稿不多做"
+        for win, want in ((1, "triposg"), (-1, "hunyuan21")):
+            app.scoring.better = lambda a, b, cfg=None, _w=win: _w
+            out, m = go()
+            assert m["model"] == want and not m.get("candidate") and "又用 TripoSG 做了一次" in out[2], (want, m["model"])
+            both = [e for e in store.list_entries(app.OUT_DIR) if e.get("group") == m["group"]]
+            assert len(both) == 2 and [e["id"] for e in both if not e.get("candidate")] == [m["id"]], both
+        run = app.run_model
+
+        def broken(model, *a, **k):
+            if model == "triposg":
+                raise RuntimeError("壞了")
+            return run(model, *a, **k)
+        app.run_model = broken
+        try:
+            assert go()[1]["model"] == "hunyuan21"
+        finally:
+            app.run_model = run
+    finally:
+        app.AUTO_RETRY, app.scoring.better = old
 
 
 def test_unexpected_error_is_friendly():
@@ -2582,7 +2652,10 @@ def test_preprocess_measures_multi_and_text():
     assert ck == [] and me["src_px"] == 900 and 0.55 < me["subject_h"] < 0.65, me
     # 門檻可以改（prefs.json 的 checks）：主體 0.61 → 「太小」門檻改成 0.7 就會提醒
     prep.configure(fake=True, log=lambda *a: None, checks={"small": 0.7, "blur": "壞掉"})
-    assert {c["code"] for c in prep.apply(r)[1]} == {"small"}
+    assert r["close"] and prep.apply(r)[1] == [], "已經自動裁近、像素夠 → 不用提醒太小"
+    big = prep.raw(_img(os.path.join(TMP, "m-big.png"), (900, 900), [("e", (100, 100, 800, 800), (230, 180, 40))]))
+    prep.configure(fake=True, log=lambda *a: None, checks={"small": 0.9, "blur": "壞掉"})
+    assert big["close"] is None and {c["code"] for c in prep.apply(big)[1]} == {"small"}
     assert prep.CFG["checks"]["blur"] == prep.BLUR_VAR, "壞掉的值要忽略"
     prep.configure(fake=True, log=lambda *a: None)
     # 多張：背面拍得比較遠（一半大）→ scale
@@ -3125,7 +3198,11 @@ def test_preview_and_master():
     small = trimesh.creation.icosphere(subdivisions=3)
     app.write_outputs(d, meta, small, {"longest": 80, "repair": False, "score": False}, 1.0, {})
     m = store.read_meta(d)
-    assert "detail" not in m["files"] and "preview" not in m["files"], m["files"]
+    assert "detail" not in m["files"] and not m["result"].get("faces_preview"), m["files"]
+    pv = trimesh.load(os.path.join(d, m["files"]["preview"]), force="mesh", process=False)      # 小的也有一份帶法線的
+    assert len(pv.faces) == m["result"]["faces"]
+    with open(os.path.join(d, m["files"]["preview"]), "rb") as fh:
+        assert b'"NORMAL"' in fh.read(4000)
 
 
 def test_detail_sheet_and_strip():
@@ -3512,7 +3589,7 @@ def test_score_in_outputs():
     assert all("分" in c for c in caps), caps
     ids = last[9]["ids"]
     m = store.read_meta(store.entry_dir(app.OUT_DIR, ids[0]))
-    assert m["score"]["total"] > 0 and m["score"]["view"]["az"] in (0, 15, 345), m["score"]
+    assert m["score"]["total"] > 0 and abs((m["score"]["view"]["az"] + 180) % 360 - 180) <= 19, m["score"]
     assert "自動評分：" in app.result_md(m) and "看不出臉細不細" in app.result_md(m)
     assert "分" in app.caption(m)
     # 草稿的假形狀每個種子都一樣 → 差不多
@@ -5849,6 +5926,54 @@ def _r8_box(project, cx=0.1, cy=2.3, r=0.3):
     return [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
 
 
+def test_view_search_three_quarter_photo():
+    """第九輪：斜拍的照片（椅子）——模型是轉正的，要找得到斜的角度，而且不能找到正後方（輪廓剛好左右相反）。"""
+    import score
+    import trimesh
+
+    def box(size, at):
+        b = trimesh.creation.box(size)
+        b.apply_translation(at)
+        return b
+    chair = trimesh.util.concatenate([box((1, .1, 1), (0, 0, 0)), box((1, 1, .1), (0, .5, -.45)), box((.12, .5, .12), (.6, .3, -.3))]
+                                     + [box((.1, .9, .1), (x, -.45, z)) for x in (-.45, .45) for z in (-.45, .45)])
+    v, f = np.asarray(chair.vertices), np.asarray(chair.faces)
+    raw = score.silhouette(v, f, 40, 14, size=256)
+    tf = score.norm_tf(raw, 256)
+    P = score.warp(raw, tf, 256)
+    r = score.view_search(P, v, f, 0.0)
+    assert r["searched"] and r["iou"] > 0.97 and abs(r["az"] - 40) <= 4 and abs(r["el"] - 14) <= 6, (r["az"], r["el"], r["iou"])
+
+
+def test_small_face_tip():
+    """第九輪：臉在照片裡太小 → 說明提醒可以頭單獨重做；夠大、換過頭的不提醒。"""
+    import app
+    base = {"id": "x", "mode": "single", "params": {}, "report": {}}
+    for pct, head, want in ((14.7, None, True), (22.4, None, False), (14.7, {"from": "y"}, False)):
+        m = dict(base, face_seen={"box": [1, 2, 3, 4], "pct": pct})
+        if head:
+            m["head"] = head
+        assert ("頭單獨重做" in app.result_md(m)) == want, (pct, head)
+
+
+def test_smooth_shading_keeps_creases():
+    """第九輪：預覽的法線——球面上是平滑的（跟真的球法線幾乎一樣）、方塊的稜角還是一面一個方向；面數不變；算圖也用得到。"""
+    import render
+    import trimesh
+    s = trimesh.creation.icosphere(subdivisions=3)
+    n = render.corner_normals(np.asarray(s.vertices), np.asarray(s.faces))
+    assert np.einsum("ijk,ijk->ij", n, s.vertices[s.faces]).min() > 0.999
+    b = trimesh.creation.box()
+    n = render.corner_normals(np.asarray(b.vertices), np.asarray(b.faces))
+    assert np.allclose(n, b.face_normals[:, None], atol=1e-6)
+    p = render.shaded(b)
+    assert len(p.vertices) == 24 and len(p.faces) == 12 and len(render.shaded(s).vertices) == len(s.vertices)
+    only = render.corner_normals(np.asarray(s.vertices), np.asarray(s.faces), [5, 9])
+    assert np.allclose(only, render.corner_normals(np.asarray(s.vertices), np.asarray(s.faces))[[5, 9]])
+    im = np.asarray(render.render_view(s, size=200, ss=1)).astype(int)[60:140, 60:140]
+    assert np.abs(np.diff(im, axis=1)).max() <= 12, "球面不能看到三角形的邊"
+
+
 def test_polish_keeps_edges():
     """第九輪：斜放的方塊加上階梯 → 磨完比較接近真的平面、角還在、照樣封閉、沒有翻面；不磨 = 原本那個；每個點有移動上限。"""
     import polish
@@ -5873,6 +5998,58 @@ def test_polish_keeps_edges():
         assert np.linalg.norm(o.vertices - m.vertices, axis=1).max() <= polish.CAP * m.extents.max() * 1.0001
         assert (o.face_normals * m.face_normals).sum(1).min() >= -1e-6, "不能翻面"
         last = e
+
+
+def test_headswap_melts_long_hair():
+    """第九輪：一路往下連的長頭髮，新的比舊的偏一點 → 漸變接合：每一層只移動一點點（原本的接法在切口錯開一階）；
+    切口以下是舊的、漸變以上是新的、照樣封閉。"""
+    import headswap as hs
+    import trimesh
+
+    def fig(dx, low):
+        ball = trimesh.creation.icosphere(4, 0.32)
+        ball.apply_translation([0, 2.3, 0])
+        neck = trimesh.creation.box(extents=[0.2, 0.8, 0.2])
+        neck.apply_translation([0, 1.9, 0])
+        hair = trimesh.creation.box(extents=[0.8, 2.3 - low, 0.12])
+        hair.apply_translation([dx, (2.3 + low) / 2, -0.25 + dx])
+        ps = [ball, neck, hair]
+        if low < 1.5:
+            b = trimesh.creation.box(extents=[0.9, 1.4, 0.45])
+            b.apply_translation([0, 0.85, 0])
+            ps.append(b)
+        m = _r8_union(ps)
+        return hs.solid(np.asarray(m.vertices) * 200, m.faces)
+    body, head = fig(0.0, 0.6), fig(0.05, 1.5)
+    v = hs.verts(head)
+    lo, hh = v[:, 1].min(), np.ptp(v[:, 1])
+    face = np.array([0, 460, 64.0])
+
+    def back(solid_):                                       # 頭髮背面每 1 px 高度的 z
+        g = solid_.to_mesh()
+        m = trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=False)
+        assert m.is_watertight
+        return np.array([m.section(plane_origin=[0, y, 0], plane_normal=[0, 1, 0]).vertices[:, 2].min()
+                         for y in np.arange(lo - 5.3, lo + 0.3 * hh, 1.0)])
+    hard, _i = hs.join(body, head, face, lambda *_a: None)
+    soft, info = hs.join(body, head, face, lambda *_a: None, lo + 0.15 * hh)
+    a, b = back(hard), back(soft)
+    assert np.abs(np.diff(a)).max() > 8 and np.abs(np.diff(b)).max() < 2.5, (np.abs(np.diff(a)).max(), np.abs(np.diff(b)).max())
+    assert abs(b[0] - a[0]) < 0.5 and abs(b[-1] - a[-1]) < 0.5 and info["melt"] and info["pieces"] == 1, (a[0], b[0], a[-1], b[-1], info)
+
+
+def test_polish_keeps_texture():
+    """第九輪：整面都是細紋（毛）→ keep_texture 時不磨、說明原因；光滑的東西照樣磨。"""
+    import polish
+    import trimesh
+    ball = trimesh.creation.icosphere(subdivisions=5)
+    rng = np.random.default_rng(1)
+    fur = trimesh.Trimesh(ball.vertices * (1 + 0.004 * rng.random((len(ball.vertices), 1))), ball.faces, process=False)
+    out, info = polish.polish(fur, "normal", keep_texture=True)
+    assert out is fur and "毛" in info["skipped"], info
+    assert polish.polish(fur, "normal")[0] is not fur
+    out, info = polish.polish(ball, "normal", keep_texture=True)
+    assert out is not ball and "skipped" not in info, info
 
 
 def test_headswap_geometry():

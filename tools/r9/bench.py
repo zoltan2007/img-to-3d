@@ -87,6 +87,27 @@ def bench(app, a):
             print("STEP", name, model, row["secs"], "s", row.get("error") or sc.get("total"), flush=True)
 
 
+def auto(app, a):
+    """The page's own path with 「自動」: picks the model, tries the other one when the outline is off."""
+    od = os.path.join(DIR, a.tag)
+    os.makedirs(od, exist_ok=True)
+    for name, path in pictures(a.only):
+        t = time.time()
+        out = None
+        for out in app.generate_single(path, "auto", 400000, 100, 50, 5.0, 512, "1024_cascade", True, a.seed, False,
+                                       a.preset, 1, True, 0, False, 0, False, 0, progress=lambda *x, **k: None):
+            pass
+        d = app.store.entry_dir(app.OUT_DIR, out[10])
+        m = app.store.read_meta(d)
+        shutil.copy(os.path.join(d, m["files"]["glb"]), os.path.join(od, "%s-%s.glb" % (name, m["model"])))
+        shutil.copy(os.path.join(d, "meta.json"), os.path.join(od, "%s-%s.json" % (name, m["model"])))
+        shutil.copy(os.path.join(d, "cutout.png"), os.path.join(od, name + "-cut.png"))
+        print("STEP auto", name, m["model"], round(time.time() - t, 1), "s", (m.get("score") or {}).get("sil"),
+              json.dumps({"polish": m.get("polish"), "face": m.get("face_seen"), "close": (m.get("prep") or {}).get("close"),
+                          "stages": (m.get("metrics") or {}).get("stages_s")}, ensure_ascii=False), flush=True)
+        print(out[2], flush=True)
+
+
 def sheet(a):
     from PIL import Image, ImageDraw
     sys.path.insert(0, pod_dir())
@@ -118,7 +139,7 @@ def sheet(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["draw", "run", "sheet"])
+    ap.add_argument("cmd", choices=["draw", "run", "auto", "sheet"])
     ap.add_argument("tag")
     ap.add_argument("--models", default="hunyuan21,triposg")
     ap.add_argument("--only", type=lambda s: s.split(","), default=None)
@@ -134,7 +155,7 @@ def main():
 
     def run(app, _level, _only=None):
         try:
-            (draw if a.cmd == "draw" else bench)(app, a)
+            {"draw": draw, "auto": auto}.get(a.cmd, bench)(app, a)
         except BaseException:   # noqa: BLE001
             traceback.print_exc()
             print("DONE failed", flush=True)
