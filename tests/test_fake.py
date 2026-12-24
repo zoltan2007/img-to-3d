@@ -1100,7 +1100,17 @@ def test_auto_first_and_second_model():
             assert m["model"] == want and not m.get("candidate") and "又用 TripoSG 做了一次" in out[2], (want, m["model"])
             both = [e for e in store.list_entries(app.OUT_DIR) if e.get("group") == m["group"]]
             assert len(both) == 2 and [e["id"] for e in both if not e.get("candidate")] == [m["id"]], both
-        run = app.run_model
+        run, gen = app.run_model, app.generate_one             # 第二個輪廓比較像、但扣分扣到沒比較好 → 要說為什麼沒留它
+
+        def thin(model, d, m, *a, **k):
+            r = gen(model, d, m, *a, **k)
+            m["score"].update(sil=60.0 if model == "hunyuan21" else 80.0, pen_why=["thin:0.18"])
+            return r
+        app.generate_one = thin
+        try:
+            assert "但要扣分：太薄的地方 18 %" in go()[0][2]
+        finally:
+            app.generate_one = gen
 
         def broken(model, *a, **k):
             if model == "triposg":

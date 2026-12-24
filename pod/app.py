@@ -1500,6 +1500,8 @@ def auto_second(model, was, meta, image_path, rgba, pinfo, preset, faces, seed, 
         store.write_meta(d, m)
     note = "第一個（%s）的輪廓只有 %.0f 分，所以又用 %s 做了一次（%.0f 分）→ 留 **%s**；另一個在作品庫「候選」" % (
         _label(was), a["sil"], _label(model), b.get("sil") or 0, _label(model if better else was))
+    if not better and (b.get("sil") or 0) > a["sil"]:      # 輪廓比較像卻沒留：說清楚，不然看起來像挑錯
+        note += "（它的輪廓比較像，但要扣分：%s，扣完沒有比較好）" % (scoring.pen_text(b.get("pen_why")) or "差距太小")
     return tuple(out) + (m2, note) if better else (None, None, None, None, note)
 
 
