@@ -22,6 +22,7 @@ DEFAULTS = {
            "print_faces": 400000, "flat": 0, "repair": True, "rnd": False},
     "price_usd_hr": 0,                       # 這台每小時多少美元（其他設定裡填；0 = 不顯示花費）
     "build_mm": [256, 256, 256],             # 印表機（或代印）的最大列印範圍 寬 × 深 × 高
+    "polish": "normal",                      # 第九輪：生成後表面磨順（off／light／normal／strong，見 polish.py）
     "price_twd_cm3": 0,                      # 代印每 cm³ 幾元（0 = 列印分析不顯示價錢）
     # 上傳檢查的門檻（第一次的猜測值；累積真照片後再調，見使用手冊）
     "checks": {"border": 0.02, "multi": 0.15, "small": 0.25, "lowres": 512, "blur": 30.0, "mv_scale": 0.25,

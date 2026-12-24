@@ -61,6 +61,7 @@ import jobs as jobq             # noqa: E402
 import notify                   # noqa: E402
 import platform_info            # noqa: E402
 import prefs                    # noqa: E402
+import polish                   # noqa: E402
 import preprocess as prep       # noqa: E402
 import printprep as pp          # noqa: E402
 import render                   # noqa: E402
@@ -1092,6 +1093,15 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
             mesh.export(os.path.join(d, raw_name))     # 修補前的原樣，修壞了可以拿這個
             meta["files"]["raw"] = raw_name
         mesh = fixed
+    level, sinfo = po.get("polish") or "off", None
+    if level != "off":
+        t = time.time()
+        try:
+            mesh, sinfo = polish.polish(mesh, level)
+        except Exception as e:   # noqa: BLE001 — 磨不了就用沒磨過的
+            log("表面磨順失敗：%r" % e)
+            sinfo = {"level": level, "skipped": "失敗"}
+        stages["polish"] = round(time.time() - t, 2)
     t = time.time()
     glb = gid + ".glb"
     mesh.export(os.path.join(d, glb))
@@ -1165,6 +1175,8 @@ def write_outputs(d, meta, mesh, po, secs, extra, progress=None):
     if extra.get("capped"):
         meta["result"]["capped"] = True
     meta["repair"] = rinfo or {"off": True}
+    if sinfo:
+        meta["polish"] = sinfo
     meta["print_opts"] = {"longest_mm": longest, "repair": bool(po.get("repair", True)),
                           "flat_pct": float(po.get("flat", 0) or 0)}
     total = sum(v for v in stages.values() if isinstance(v, (int, float)))
@@ -1291,6 +1303,10 @@ def result_md(meta, done=True):
         lines.append("- %s%s" % (scoring.line(meta["score"]), scoring.EXPLAIN))
     if r.get("res"):
         lines.append("- 解析度：%d" % r["res"])
+    sm = meta.get("polish") or {}
+    if sm and not sm.get("skipped") and sm.get("level") != "off":
+        lines.append("- 表面磨順：%s（去掉細波紋和鋸齒，邊角留著；最多移動 %.2f mm）" % (
+            polish.LEVEL_ZH[sm["level"]], sm.get("max_pct", 0) / 100.0 * max(r.get("size_mm") or [0])))
     if r.get("capped"):
         lines.append("- TRELLIS.2 原始網格太大，已先簡化到 200 萬面")
     cav = (meta.get("metrics") or {}).get("cavities") or {}
@@ -1380,8 +1396,14 @@ def fine_params(model, seed, faces, remesh=True):
                         f.get("tres", "1024_cascade"), remesh, faces, seed, "fine")
 
 
-def print_opts(longest, repair, flat):
-    return {"longest": float(longest), "repair": bool(repair), "flat": float(flat or 0)}
+def polish_level():
+    lv = P().get("polish")
+    return lv if lv in polish.LEVELS else polish.DEFAULT
+
+
+def print_opts(longest, repair, flat, smooth=None):
+    """smooth = 表面磨順的力度；None = 照「其他設定」。從做好的作品改出來的（換頭、修平）要傳 "off"，不然會磨兩次。"""
+    return {"longest": float(longest), "repair": bool(repair), "flat": float(flat or 0), "polish": smooth or polish_level()}
 
 
 def generate_one(model, d, meta, rgba, p, po, progress):
@@ -3027,7 +3049,7 @@ def _head_make(run, index, fine, by, longest_mm, prog, t0, body=None, cb=None):
         nmeta["files"]["thumb"] = "thumb.jpg"
         stage(prog, 0.88, 4)
         # headswap 保證是封閉的：不要再修補（可能重建外殼，把臉弄糊）
-        view, files = write_outputs(nd, nmeta, mesh, print_opts(longest, False, po.get("flat_pct", 0)), time.time() - t0,
+        view, files = write_outputs(nd, nmeta, mesh, print_opts(longest, False, po.get("flat_pct", 0), "off"), time.time() - t0,
                                     {"faces_raw": int(len(mesh.faces)), "stages": {"generate": round(t2 - t0, 1)}}, prog)
     except Exception:
         shutil.rmtree(nd, ignore_errors=True)
@@ -3343,7 +3365,7 @@ def face_fix(gid, tap_xy, radius_pct=None, strength="normal", mode="fill", longe
         nmeta["files"]["thumb"] = "thumb.jpg"
     try:
         stage(prog, 0.3, 4)
-        po2 = print_opts(longest, po.get("repair", True) and not keep_closed, po.get("flat_pct", 0))
+        po2 = print_opts(longest, po.get("repair", True) and not keep_closed, po.get("flat_pct", 0), "off")
         out_view, files = write_outputs(nd, nmeta, new, po2, time.time() - t0,
                                         {"faces_raw": int(len(mesh.faces)), "stages": stages}, prog)
         nmeta = store.read_meta(nd) or nmeta
@@ -6276,7 +6298,8 @@ def ui_faces(ui):
 
 def other_values(pf):
     b = list(pf.get("build_mm") or [256, 256, 256]) + [256, 256, 256]
-    return [float(pf.get("price_usd_hr") or 0), b[0], b[1], b[2], float(pf.get("price_twd_cm3") or 0)]
+    return [float(pf.get("price_usd_hr") or 0), b[0], b[1], b[2], float(pf.get("price_twd_cm3") or 0),
+            pf.get("polish") if pf.get("polish") in polish.LEVELS else polish.DEFAULT]
 
 
 def load_prefs():
@@ -6292,11 +6315,12 @@ def reset_prefs():
     return ui_values(ui)
 
 
-def save_other(price, bx, by, bz, twd):
+def save_other(price, bx, by, bz, twd, smooth=None):
     vals = [float(x or 0) for x in (price, bx, by, bz, twd)]
     if min(vals[1:4]) <= 0:
         raise gr.Error("列印範圍三個數字都要大於 0")
-    prefs.save(PREFS_PATH, {"price_usd_hr": vals[0], "build_mm": vals[1:4], "price_twd_cm3": vals[4]}, log=log)
+    prefs.save(PREFS_PATH, {"price_usd_hr": vals[0], "build_mm": vals[1:4], "price_twd_cm3": vals[4],
+                            "polish": smooth if smooth in polish.LEVELS else polish_level()}, log=log)
     gr.Info("設定已存（存在雲端，換網址也在）")
     return idle_view()[0]
 
@@ -6778,7 +6802,7 @@ def build_ui():
         h_open.change(history_open, [h_open, g_model, g_fav, g_limit], [tabs, g_model, g_fav, g_limit] + lst_out + [g_mm])
 
         # ── 其他設定（整頁最下面） ──
-        with gr.Accordion("其他設定（花費、印表機大小、Telegram 測試、自我檢查）", open=False):
+        with gr.Accordion("其他設定（表面磨順、花費、印表機大小、Telegram 測試、自我檢查）", open=False):
             o_price = gr.Number(value=0, label="這台每小時多少美元（RunPod 網站上看；0 = 不顯示花費）", precision=2)
             gr.Markdown("印表機（或代印）最大列印範圍，mm：")
             with gr.Row():
@@ -6786,6 +6810,8 @@ def build_ui():
                 o_by = gr.Number(value=256, label="深", precision=0, min_width=60)
                 o_bz = gr.Number(value=256, label="高", precision=0, min_width=60)
             o_twd = gr.Number(value=0, label="代印每 cm³ 幾元（列印分析估價用；0 = 不顯示）", precision=1)
+            o_smooth = gr.Radio([(polish.LEVEL_ZH[k], k) for k in polish.LEVELS], value=polish.DEFAULT, elem_id="o-smooth",
+                                label="表面磨順（之後新生成的都會套用；毛、布紋想留多一點就選「輕」）")
             with gr.Row():
                 o_save = gr.Button("存設定", size="sm", variant="primary")
                 o_test = gr.Button("傳一則測試通知", size="sm")
@@ -6796,7 +6822,7 @@ def build_ui():
                 o_bundle = gr.Button("下載紀錄包", size="sm", elem_id="bundle-btn")
             o_doc_md = gr.Markdown(elem_id="doctor-out")
             o_bundle_file = gr.File(label="紀錄包", visible=False, elem_id="bundle-file")
-        other = [o_price, o_bx, o_by, o_bz, o_twd]
+        other = [o_price, o_bx, o_by, o_bz, o_twd, o_smooth]
         o_save.click(save_other, other, idle_html)
         o_test.click(test_notify, None, None)
         o_doc.click(run_doctor, None, o_doc_md, concurrency_id="cpu")

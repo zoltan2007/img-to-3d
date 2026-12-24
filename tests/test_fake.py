@@ -5849,6 +5849,32 @@ def _r8_box(project, cx=0.1, cy=2.3, r=0.3):
     return [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
 
 
+def test_polish_keeps_edges():
+    """第九輪：斜放的方塊加上階梯 → 磨完比較接近真的平面、角還在、照樣封閉、沒有翻面；不磨 = 原本那個；每個點有移動上限。"""
+    import polish
+    import trimesh
+    from skimage import measure
+    g = np.mgrid[-1:1:70j, -1:1:70j, -1:1:70j]
+    r = trimesh.transformations.rotation_matrix(0.5, [1, 2, 3])[:3, :3]
+    d = np.abs(np.einsum("ij,jxyz->ixyz", r, g)).max(0) - 0.55
+    v, f, _n, _v = measure.marching_cubes(np.round(d * 40) / 40, 0.001)
+    m = trimesh.Trimesh(v, f)
+
+    def off(x):
+        p = (x.vertices / 69 * 2 - 1) @ r.T
+        return (np.abs(p).max(1) - 0.55).std(), np.linalg.norm(p, axis=1).max()
+    assert polish.polish(m, "off")[0] is m
+    last = off(m)[0]
+    for level in ("light", "normal", "strong"):
+        o, info = polish.polish(m, level)
+        e, corner = off(o)
+        assert o.is_watertight and len(o.faces) == len(m.faces) and e < last, (level, e, last, info)
+        assert abs(corner - off(m)[1]) < 0.02, "角不能磨圓"
+        assert np.linalg.norm(o.vertices - m.vertices, axis=1).max() <= polish.CAP * m.extents.max() * 1.0001
+        assert (o.face_normals * m.face_normals).sum(1).min() >= -1e-6, "不能翻面"
+        last = e
+
+
 def test_headswap_geometry():
     """第八輪（幾何）：裁頭（不要直桿、不要肩膀）→ 相機來回 → 換上新的頭：封閉、直桿和身體不動、新的鼻子在對的地方；
     不封閉、太小、位置不對 → 中文的 SwapError；精修過的頭髮＋原本的臉合在一起。"""
