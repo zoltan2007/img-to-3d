@@ -50,6 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import autoopt                  # noqa: E402
+import engrave                  # noqa: E402
 import facefix                  # noqa: E402
 import facepick
 import headswap
@@ -3534,6 +3535,139 @@ def _facefix_note(t0, nid):
     note_done(t0, "臉部修平", [nid], photos=photos, line=facefix_md_line(meta or {}).replace("**", "") or None)
 
 
+# ───────────────────────── 第十輪：把照片上的圖案刻上去 ─────────────────────────
+
+ENGRAVE_ABOUT = ("模型只有形狀，照片裡「畫上去」的花紋、字、商標做出來是平的。這裡把照片上**比旁邊深的地方**淺淺刻進表面"
+                 "（豹紋、商標、衣服花樣、眼睛）。\n\n- 只刻照片看得到的那一面，背面不動；**素面的東西不要用**，會把影子也刻進去"
+                 "\n- 不用顯卡，約 1 分鐘，存成新的一件，原本那件留著")
+
+
+def can_engrave(meta, d=None):
+    """「把照片上的圖案刻上去」能不能用在這一筆。回傳 (可以?, 原因)。"""
+    ok, why = can_facefix(meta, d)
+    if not ok:
+        return False, why.replace("臉部修平", "刻圖案").replace("修平", "刻")
+    if meta.get("mode") not in ("single", "text"):
+        return False, "刻圖案只能用在一張照片做的作品"
+    if meta.get("engrave"):
+        return False, "這件已經刻過了。要換深淺，到作品庫點原本那件再刻一次"
+    d = d or store.entry_dir(OUT_DIR, meta["id"])
+    if not os.path.exists(os.path.join(d, "cutout.png")):
+        return False, "這筆沒有留下去背的照片"
+    return True, ""
+
+
+def engrave_md_line(meta):
+    e = meta.get("engrave") or {}
+    if not e:
+        return ""
+    mm = float((meta.get("print_opts") or {}).get("longest_mm") or 80)
+    return "**刻上照片的圖案**：深淺「%s」，最深 %.2f mm（以最長邊 %d mm 計）。" % (
+        engrave.LEVEL_ZH.get(e.get("level"), e.get("level")), float(e.get("max_pct") or 0) / 100 * mm, mm)
+
+
+def engrave_entry(gid, level="normal", longest_mm=None, progress=None):
+    """這一筆的主網格＋它的去背照片 → 刻上圖案 → 同一組的新一筆（fixed_from）。回傳 (預覽, 檔案, 說明, 新 id)。"""
+    d, meta, _ = _detail(gid) if gid else (None, None, None)
+    if not meta:
+        raise gr.Error("找不到這筆作品")
+    ok, why = can_engrave(meta, d)
+    if not ok:
+        raise gr.Error(why)
+    level = level if engrave.LEVELS.get(level) else "normal"
+    prog = progress or (lambda *a, **k: None)
+    t0 = time.time()
+    stage(prog, 0.05, 2, "讀網格")
+    mesh = load_glb(os.path.join(d, meta["files"]["glb"]))
+    stage(prog, 0.1, 3, "對照片、刻圖案")
+    try:
+        with Image.open(os.path.join(d, "cutout.png")) as im:
+            new, info = engrave.engrave(mesh, im.convert("RGBA"), level, scoring.prior_for(meta.get("model")), log)
+    except engrave.EngraveError as e:
+        raise gr.Error(str(e)) from None
+    po = dict(meta.get("print_opts") or {})
+    longest = float(longest_mm or po.get("longest_mm", 80))
+    keep_closed = bool(mesh.is_watertight) and pp.is_manifold(new) is True
+    nd, nmeta = new_entry(meta.get("mode") or "single", meta.get("model"), meta.get("group") or gid)
+    try:
+        for name in sorted(os.listdir(d)):
+            if name.startswith(("input", "cutout")) and name.endswith(".png"):
+                shutil.copy(os.path.join(d, name), os.path.join(nd, name))
+        nmeta.update(fixed_from=gid, prep=meta.get("prep"), text=meta.get("text"), params=dict(meta.get("params") or {}, engrave=level),
+                     views=meta.get("views") or ["front"], face_seen=meta.get("face_seen"), engrave=dict(info, **{"from": gid}))
+        po2 = print_opts(longest, po.get("repair", True) and not keep_closed, po.get("flat_pct", 0), "off")
+        out_view, files = write_outputs(nd, nmeta, new, po2, time.time() - t0,
+                                        {"faces_raw": int(len(mesh.faces)), "stages": {"engrave": info["secs"]}}, prog)
+        nmeta = store.read_meta(nd) or nmeta
+        stage(prog, 0.97, 5, "前後比較圖")
+        tmp = []
+        try:
+            for k, m in enumerate((mesh, new)):
+                tmp.append(os.path.join(nd, "engrave-%d.jpg" % k))
+                render.render_view(m, info["az"], info["el"], 640).save(tmp[-1], "JPEG", quality=88)
+            if render.compare_strip(tmp, os.path.join(nd, "engrave-compare.jpg")):
+                nmeta["files"]["engrave_compare"] = "engrave-compare.jpg"
+        except Exception as e:   # noqa: BLE001 — 比較圖失敗不影響成品
+            log("刻圖案的比較圖失敗：%r" % e)
+        for t in tmp:
+            if os.path.exists(t):
+                os.remove(t)
+        store.write_meta(nd, nmeta)
+    except Exception as e:
+        shutil.rmtree(nd, ignore_errors=True)
+        log("刻圖案失敗：%r" % e)
+        if isinstance(e, gr.Error):
+            raise
+        raise _unexpected(e) from e
+    info_md = result_md(nmeta) + "\n\n已存進「作品庫」（`%s`）。" % nmeta["id"] + "\n\n" + engrave_md_line(nmeta)
+    return out_view, files, info_md, nmeta["id"]
+
+
+def _engrave_job(gid, level, mm, progress):
+    t0 = time.time()
+    try:
+        with busy():
+            out = engrave_entry(gid, level, mm, progress)
+    except Exception as e:
+        note_fail(t0, "刻圖案", e)
+        raise
+    d, meta, _ = _detail(out[3])
+    f = (meta or {}).get("files", {}).get("engrave_compare")
+    note_done(t0, "刻圖案", [out[3]], photos=[os.path.join(d, f)] if f else None,
+              line=engrave_md_line(meta or {}).replace("**", "") or None)
+    return out
+
+
+def engrave_current(gid, level, longest_mm, progress=gr.Progress()):
+    """單張分頁（背景工作 engrave；不用顯卡）。輸出跟 facefix_current 一樣。"""
+    return _engrave_job(gid, level, longest_mm, progress) + (_hide(), _hide(), _hide())
+
+
+def gallery_engrave(gid, level, mm, progress=gr.Progress()):
+    """作品庫（背景工作 gengrave）。回傳新的一筆的 id。"""
+    return _engrave_job(gid, level, mm, progress)[3]
+
+
+def _engrave_check(gid):
+    meta = _detail(gid)[1] if gid else None
+    if not meta:
+        raise gr.Error("先生成一個（或點一個作品）")
+    ok, why = can_engrave(meta)
+    if not ok:
+        raise gr.Error(why)
+    return "刻圖案・%s 種子 %s" % (meta.get("model_label", ""), (meta.get("params") or {}).get("seed", "?"))
+
+
+def submit_engrave(gid, level, longest_mm, b_state=None):
+    title = _engrave_check(gid)
+    return _accepted("engrave", title, {"gid": gid, "level": level, "longest_mm": longest_mm},
+                     extra={"ctx": b_state if isinstance(b_state, dict) else None})
+
+
+def submit_gengrave(gid, level, mm):
+    return _accepted("gengrave", _engrave_check(gid) + "（%s）" % gid, {"gid": gid, "level": level, "mm": mm})
+
+
 def can_reroll(meta):
     """「換個種子再精修一次」：這筆是二次精修的結果、原本那筆還在、而且可以精修。回傳 (可以?, 原因)。"""
     if not meta or (meta.get("params") or {}).get("preset") != "ultra" or not meta.get("refined_from") \
@@ -4120,6 +4254,8 @@ def caption(meta):
         s = "超細 · " + s
     if meta.get("facefix"):
         s = "修平 · " + s
+    if meta.get("engrave"):
+        s = "刻圖案 · " + s
     if meta.get("head"):
         s = "換頭 · " + s
     if meta.get("candidate"):
@@ -4285,6 +4421,8 @@ def detail_md(meta):
         lines.append(auto_md_detail(meta))
     if meta.get("facefix"):
         lines.append("- 臉部修平自 `%s`：%s" % (meta["facefix"].get("from"), facefix_md_line(meta)))
+    if meta.get("engrave"):
+        lines.append("- 刻圖案自 `%s`：%s" % (meta["engrave"].get("from"), engrave_md_line(meta)))
     if meta.get("head"):
         lines.append("- " + head_md_line(meta))
     if meta.get("redecode"):
@@ -4555,6 +4693,7 @@ JOB_KINDS = {
     "uface": ("uface_current", "single"), "guface": ("gallery_uface", "gallery"),           # 第七輪：臉多試幾次
     "upick": ("upick_current", "single"), "gupick": ("gallery_upick", "gallery"),           # 第七輪：改用這個臉
     "head": ("head_current", "single"), "ghead": ("gallery_head", "gallery"),               # 第八輪：頭單獨重做
+    "engrave": ("engrave_current", "single"), "gengrave": ("gallery_engrave", "gallery"),   # 第十輪：刻圖案
     "hpick": ("hpick_current", "single"), "ghpick": ("gallery_hpick", "gallery"),           # 第八輪：改用這個頭
 }
 TAB_SLOTS = {"single": ("single",), "multi": ("multi",), "text": ("t2i", "t3d"), "gallery": ("gallery",)}
@@ -5360,14 +5499,14 @@ def render_gallery(_sig, model, fav_only, limit, selidx, seen):
     if not fresh or job["status"] != "done":
         return tuple(gallery_refresh(model, fav_only, limit, selidx)) + (new_seen,)
     p = job_payload(job)
-    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix", "guface", "gupick", "ghead", "ghpick"):
+    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix", "guface", "gupick", "ghead", "ghpick", "gengrave"):
         # 工作回傳的那一件（跑掉自動重做的話，entries 的第一個是沒過的那件）；沒有就第一個
         nid = p if isinstance(p, str) else (job.get("entries") or [None])[0]
         ids = gallery_list(model, fav_only, limit)[1]
         pos = ids.index(nid) if nid in ids else 0      # 新的一筆通常是第一個（同一秒建的就不一定）
         done = {"gredecode": "再細一級做好了", "gultra": "二次精修（超細）做好了",
                 "gfacefix": "臉部修平做好了", "guface": "二次精修（臉多試幾次）做好了",
-                "gupick": "換了臉的那一件做好了", "ghead": "頭單獨重做好了", "ghpick": "換了頭的那一件做好了"}.get(job["kind"], "用精細模式重做好了")
+                "gupick": "換了臉的那一件做好了", "ghead": "頭單獨重做好了", "gengrave": "刻好圖案的那一件做好了", "ghpick": "換了頭的那一件做好了"}.get(job["kind"], "用精細模式重做好了")
         out = list(gallery_refresh(model, fav_only, limit, pos, note="\n\n（%s，這是新的一筆）" % done))
         out[0] = gr.update(value=out[0], selected_index=pos)
         return tuple(out) + (new_seen,)
@@ -6148,13 +6287,22 @@ def round8_block(pre):
         w["hd_md"] = gr.Markdown(elem_classes="plan", elem_id=pre + "hd-md")
         w["hd_btn"] = gr.Button("把頭單獨重做，存成新的一件", variant="primary", size="sm", elem_id=pre + "hd-btn")
     w["hd_box"] = gr.State(None)
+    # 第十輪：把照片上的圖案刻上去
+    w["en_cmp_md"] = gr.Markdown(visible=False, elem_id=pre + "en-cmp-md")
+    w["en_cmp"] = gr.Image(show_label=False, interactive=False, visible=False, elem_id=pre + "en-cmp",
+                           show_download_button=False, show_fullscreen_button=False)
+    with gr.Accordion("把照片上的圖案刻上去（花紋、字、商標）", open=False, visible=False, elem_id=pre + "en-acc") as w["en_acc"]:
+        gr.Markdown(ENGRAVE_ABOUT, elem_classes="plan")
+        w["en_lv"] = gr.Radio([(engrave.LEVEL_ZH[k], k) for k in engrave.LEVELS if engrave.LEVELS[k]], value="normal",
+                              label="刻多深（100 mm 的模型：淺 0.25、中 0.4、深 0.6 mm）", elem_id=pre + "en-lv")
+        w["en_btn"] = gr.Button("刻上去，存成新的一件", variant="primary", size="sm", elem_id=pre + "en-btn")
     return w
 
 
 def round8_outputs(w):
     """entry_extras 第 28 個以後的輸出（順序要跟 head_extras 一樣）。"""
     return [w[k] for k in ("hd_acc", "hd_img", "hd_box", "hd_prev", "hd_hint", "hd_cmp", "hd_strip_md", "hd_strip", "hd_pick",
-                           "hd_fine", "hd_pick_btn", "hd_pick_md", "hd_cmp_md")]
+                           "hd_fine", "hd_pick_btn", "hd_pick_md", "hd_cmp_md", "en_acc", "en_cmp_md", "en_cmp")]
 
 
 def round8_wire(w, gid, mm, tick_out, sub, ctx=None):
@@ -6167,9 +6315,11 @@ def round8_wire(w, gid, mm, tick_out, sub, ctx=None):
     if ctx is not None:
         w["hd_btn"].click(submit_head, [gid, mm, w["hd_box"], w["hd_n"], ctx], tick_out, **sub)
         w["hd_pick_btn"].click(submit_hpick, [gid, w["hd_pick"], w["hd_fine"], mm, ctx], tick_out, **sub)
+        w["en_btn"].click(submit_engrave, [gid, w["en_lv"], mm, ctx], tick_out, **sub)
     else:
         w["hd_btn"].click(submit_ghead, [gid, mm, w["hd_box"], w["hd_n"]], tick_out, **sub)
         w["hd_pick_btn"].click(submit_ghpick, [gid, w["hd_pick"], w["hd_fine"], mm], tick_out, **sub)
+        w["en_btn"].click(submit_gengrave, [gid, w["en_lv"], mm], tick_out, **sub)
 
 
 def round6_block(pre):
@@ -6946,7 +7096,7 @@ def entry_extras(gid):
     if not meta:
         return (off_img, _hide(), _hide(), off_md, off_img,
                 gr.update(visible=False, open=False), gr.update(value=None), "", None, off_md, off_img,
-                _hide(), off_md, gr.update(value=False, visible=False), _hide()) + face_extras(None, None) + head_extras(None, None)
+                _hide(), off_md, gr.update(value=False, visible=False), _hide()) + face_extras(None, None) + head_extras(None, None) + engrave_extras(None, None)
     det = meta["files"].get("detail")
     p = os.path.join(d, det) if det else None
     img = gr.update(value=p, visible=True) if p and os.path.exists(p) else gr.update(value=None, visible=False)
@@ -6967,7 +7117,17 @@ def entry_extras(gid):
             gr.update(value=ff_res, visible=bool(ff_res)),
             gr.update(value=ff_cmp, visible=True) if ff_cmp else off_img,
             gr.update(visible=bool(rr)), gr.update(value=rr, visible=bool(rr)),
-            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide()) + face_extras(meta, d) + head_extras(meta, d)
+            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide()) + face_extras(meta, d) + head_extras(meta, d) + engrave_extras(meta, d)
+
+
+def engrave_extras(meta, d):
+    """entry_extras 最後三個（第十輪）：刻圖案那一格、前後比較的標題、前後比較圖。"""
+    f = ((meta or {}).get("files") or {}).get("engrave_compare")
+    p = os.path.join(d, f) if f else None
+    on = bool(p and os.path.exists(p))
+    return (gr.update(visible=bool(meta and can_engrave(meta, d)[0]), open=False),
+            gr.update(value="**刻圖案前後**（左：刻之前，右：刻之後）" if on else "", visible=on),
+            gr.update(value=p if on else None, visible=on))
 
 
 def head_extras(meta, d):

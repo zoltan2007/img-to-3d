@@ -4796,7 +4796,7 @@ def test_facefix_app_and_jobs():
     except gr.Error as e:
         assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
     ex = app.entry_extras(gid)
-    assert len(ex) == 40 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
+    assert len(ex) == 43 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
     stl0 = open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read()
     out = app.submit_facefix(gid, tap, 15, "normal", "fill", 80, None)
     assert len(out) == 16
@@ -5671,7 +5671,7 @@ def test_face_pick_job():
         rs = app.render_single()
         assert rs[10] == nid and "改用這個臉" in rs[2]
         ex = app.entry_extras(nid)
-        assert len(ex) == 40 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
+        assert len(ex) == 43 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
         assert ex[23]["choices"] == [("第 2 個（種子 45）", 1), ("第 3 個（種子 46）", 2)] and ex[23]["value"] == 1
         assert ex[24]["visible"] and "不用重算" in ex[25]["value"] and "候選留到 20" in ex[25]["value"], ex[25]
         calls.clear()
@@ -5806,7 +5806,7 @@ def test_face_ui_plan_and_submit():
         # 關著：不自動找
         assert app.face_of(m) is None and not seen
         ex = app.entry_extras(gid)
-        assert len(ex) == 40 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
+        assert len(ex) == 43 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
         assert not ex[22]["visible"] and not ex[23]["visible"] and not ex[24]["visible"] and not ex[25]["visible"]
         o = app.face_open(gid, True, 3)
         assert o[0]["visible"] and o[1]["value"] is not None and o[2] is None and o[4] == "請在照片上點一下臉的中間。" and "臉多試" in o[5]
@@ -5878,7 +5878,7 @@ def test_no_face_path_untouched():
     assert "face" not in m and "face" not in m["ultra"] and "face_cands" not in m["files"]
     assert "face" not in src and "face_run" not in src and not os.path.exists(os.path.join(app.OUT_DIR, "_face"))
     ex = app.entry_extras(nid)
-    assert len(ex) == 40 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
+    assert len(ex) == 43 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
     assert app.detail_centre(m, None) is None and app.entry_extras(None)[15]["visible"] is False
 
 
@@ -6150,7 +6150,7 @@ def test_head_remake_app():
     app, gid, box = _r8_app("r8app")
     src = _meta(app, gid)
     ex = app.entry_extras(gid)
-    assert len(ex) == 40 and ex[27]["visible"] and not any(x["visible"] for x in ex[32:]), ex[27:]
+    assert len(ex) == 43 and ex[27]["visible"] and not any(x["visible"] for x in ex[32:40]), ex[27:]
     o = app.head_open(gid)
     assert o[0]["value"] is not None and "生成 4 個頭" in o[5] and "估的" in o[5] and "**先**按「二次精修" in o[5], o[5]
     k = app.FACE_PHOTO / 1200.0
@@ -6298,6 +6298,89 @@ def test_head_remake_failures():
     assert len(store.list_entries(app.OUT_DIR)) == n1 and len([x for x in os.listdir(app.OUT_DIR) if store.ID_RE.match(x)]) == n1
     m = _meta(app, gid)
     assert not app.can_head(dict(m, params={"preset": "draft"}))[0] and not app.can_head(dict(m, mode="multi"))[0]
+
+
+def _engrave_case():
+    """一塊有凸塊的板子＋照片（同一個輪廓，中間畫一個深色的圓）。"""
+    import trimesh
+    import render
+    m = _r8_union([trimesh.creation.box(extents=[2, 2.6, 0.5]), trimesh.creation.box(
+        extents=[0.7, 0.7, 0.5], transform=trimesh.transformations.translation_matrix([0.95, 1.2, 0]))])
+    for _ in range(4):
+        m = m.subdivide()
+    im = render.render_view(m, 0, 0, 600)
+    a = np.asarray(im.convert("L")) < render.BG[0] - 8
+    ys, xs = np.nonzero(a)
+    k = 2.95 / np.ptp(ys)                                  # 一個像素多大
+    cx, cy = xs.min() + 1.0 / k, ys.max() - 1.3 / k        # 板子中間
+    yy, xx = np.mgrid[:600, :600]
+    lum = np.full(a.shape, 200, np.uint8)
+    lum[np.hypot((xx - cx) * k, (yy - cy) * k) < 0.12] = 20
+    im = Image.merge("RGBA", [Image.fromarray(lum)] * 3 + [Image.fromarray((a * 255).astype(np.uint8))])
+    return m, im
+
+
+def test_engrave_pattern():
+    """第十輪：照片上深色的圓刻進正面、深度對、旁邊和背面不動、照樣封閉；很薄的地方刻得淺；沒圖案／輪廓不合 → 不做。"""
+    import engrave
+    import trimesh
+    m, im = _engrave_case()
+    out, info = engrave.engrave(m, im, "normal", 0.0, lambda *_a: None)
+    L = float(m.extents.max())
+    v = np.asarray(out.vertices)
+    assert out.is_watertight and len(out.faces) > len(m.faces) and info["iou"] > 0.97, info
+    r = np.hypot(v[:, 0], v[:, 1])
+    front = v[:, 2] > 0.1
+    dep = (0.25 - v[front & (r < 0.07), 2])
+    assert abs(np.median(dep) - 0.004 * L) < 0.0008 * L, (np.median(dep) / L, info)
+    assert np.abs(v[front & (r > 0.22) & (r < 0.9), 2] - 0.25).max() < 0.0006 * L, "圓外面不動"
+    assert np.allclose(v[~front & (np.abs(v[:, 2]) > 0.24), 2], -0.25), "背面不動"
+    thin = m.copy()
+    thin.vertices = np.asarray(m.vertices) * [1, 1, 0.02]           # 0.01 厚 → 最多刻 1/4
+    o2, _i = engrave.engrave(thin, im, "deep", 0.0, lambda *_a: None)
+    assert o2.is_watertight and 0.002 < 0.005 - np.asarray(o2.vertices)[(np.asarray(o2.vertices)[:, 2] > 0) & (np.hypot(*np.asarray(o2.vertices)[:, :2].T) < 0.07), 2].min() < 0.0027
+    plain = Image.merge("RGBA", [Image.new("L", im.size, 180)] * 3 + [im.getchannel("A")])
+    for mesh, pic, word in ((m, plain, "沒有明顯的圖案"), (trimesh.creation.cylinder(0.1, 3), im, "疊合")):
+        try:
+            engrave.engrave(mesh, pic, "normal", 0.0, lambda *_a: None)
+            raise AssertionError("要擋")
+        except engrave.EngraveError as e:
+            assert word in str(e), str(e)
+
+
+def test_engrave_app_and_jobs():
+    """第十輪（app）：單張／作品庫的「刻上去」→ 新的一筆（原本那筆不動）、封閉、前後比較圖、說明；刻過的不能再刻；草稿、多張不行。"""
+    import gradio as gr
+    app = _job_app("r10en", secs=0.02)
+    m, im = _engrave_case()
+    gid = _ff_entry(app, m, "plate")
+    d = store.entry_dir(app.OUT_DIR, gid)
+    im.save(os.path.join(d, "cutout.png"))
+    before = open(os.path.join(d, "meta.json"), "rb").read()
+    ex = app.entry_extras(gid)
+    assert len(ex) == 43 and ex[40]["visible"] and not ex[41]["visible"] and not ex[42]["visible"]
+    assert len(app.submit_engrave(gid, "deep", 100, None)) == 16
+    j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j["kind"] == "engrave" and j["status"] == "done", j.get("error")
+    app.submit_gengrave(gid, "light", 100)
+    j2 = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
+    assert j2["kind"] == "gengrave" and j2["status"] == "done", j2.get("error")
+    assert open(os.path.join(d, "meta.json"), "rb").read() == before, "原本那筆不動"
+    n = _meta(app, j["entries"][0])
+    dn = store.entry_dir(app.OUT_DIR, n["id"])
+    assert n["fixed_from"] == gid and n["engrave"]["level"] == "deep" and _meta(app, j2["entries"][0])["engrave"]["level"] == "light"
+    assert app.load_glb(os.path.join(dn, n["files"]["glb"])).is_watertight and n["files"]["stl"] and os.path.exists(os.path.join(dn, "cutout.png"))
+    assert "最深 0.6" in app.engrave_md_line(n), app.engrave_md_line(n)
+    ex = app.entry_extras(n["id"])
+    assert not ex[40]["visible"] and ex[41]["visible"] and ex[42]["value"].endswith("engrave-compare.jpg")
+    try:
+        app.submit_engrave(n["id"], "normal", 100, None)
+        raise AssertionError("刻過的要擋")
+    except gr.Error as e:
+        assert "已經刻過" in _msg(e)
+    m0 = _meta(app, gid)
+    assert not app.can_engrave(dict(m0, params={"preset": "draft"}))[0] and not app.can_engrave(dict(m0, mode="multi"))[0]
+    assert app.entry_extras(None)[40]["visible"] is False
 
 
 def _stop_jobs():
