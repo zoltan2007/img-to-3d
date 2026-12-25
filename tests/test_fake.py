@@ -6048,6 +6048,46 @@ def test_headswap_melts_long_hair():
     assert abs(b[0] - a[0]) < 0.5 and abs(b[-1] - a[-1]) < 0.5 and info["melt"] and info["pieces"] == 1, (a[0], b[0], a[-1], b[-1], info)
 
 
+def test_headswap_no_ledge_under_chin():
+    """第十一輪：舊的下巴垂到切口下面（會被刪掉）→ 漸變那一段從脖子往外長成斜坡，不會在切口留一圈平台。"""
+    import headswap as hs
+    import trimesh
+
+    def fig(chin, low, wide=0.2):
+        ball = trimesh.creation.icosphere(4, 0.32)
+        ball.apply_translation([0, 2.3, 0])
+        neck = trimesh.creation.box(extents=[wide, 2.3 - low, wide])
+        neck.apply_translation([0, (2.3 + low) / 2, 0])
+        jaw = trimesh.creation.box(extents=[0.4, 2.3 - chin, 0.3])
+        jaw.apply_translation([0, (2.3 + chin) / 2, 0.14])
+        ps = [ball, neck, jaw]
+        if low < 1.5:
+            b = trimesh.creation.box(extents=[0.9, 1.0, 0.45])
+            b.apply_translation([0, 0.65, 0])
+            ps.append(b)
+        m = _r8_union(ps)
+        return hs.solid(np.asarray(m.vertices) * 200, m.faces)
+    head = fig(1.9, 1.5, 0.36)                             # 新的脖子比舊的粗：舊的下巴才會變成懸空的一塊
+    v = hs.verts(head)
+    lo, hh = v[:, 1].min(), np.ptp(v[:, 1])
+    cut = lo + hs.CUT * hh
+    body = fig(cut / 200 - 0.03, 0.6)                       # 舊的下巴只比切口低一點點
+
+    def step():                                             # 每往上 1 px，正面最多往外跳多少
+        out, info = hs.join(body, head, np.array([0, 460, 64.0]), lambda *_a: None, lo + 0.15 * hh)
+        g = out.to_mesh()
+        m = trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=False)
+        assert m.is_watertight and info["tips"] == 1 and info["melt"] and info["pieces"] == 1, info
+        return np.diff([m.section(plane_origin=[0, y, 0], plane_normal=[0, 1, 0]).vertices[:, 2].max()
+                        for y in np.arange(cut - 4.3, cut + 0.2 * hh, 1.0)]).max()
+    now, melt = step(), hs.melt
+    hs.melt = lambda a, b, c, t, h, below=None: melt(a, b, c, t, h)          # 沒有限制斜度
+    try:
+        assert now < 3 and step() > 10, now
+    finally:
+        hs.melt = melt
+
+
 def test_polish_keeps_texture():
     """第九輪：整面都是細紋（毛）→ keep_texture 時不磨、說明原因；光滑的東西照樣磨。"""
     import polish
@@ -6335,6 +6375,7 @@ def test_engrave_pattern():
     assert abs(np.median(dep) - 0.004 * L) < 0.0008 * L, (np.median(dep) / L, info)
     assert np.abs(v[front & (r > 0.22) & (r < 0.9), 2] - 0.25).max() < 0.0006 * L, "圓外面不動"
     assert np.allclose(v[~front & (np.abs(v[:, 2]) > 0.24), 2], -0.25), "背面不動"
+    assert info["lens"] == 0 and info["lines"] > 0, info           # 正交拍的照片 → 不用透視
     thin = m.copy()
     thin.vertices = np.asarray(m.vertices) * [1, 1, 0.02]           # 0.01 厚 → 最多刻 1/4
     o2, _i = engrave.engrave(thin, im, "deep", 0.0, lambda *_a: None)
@@ -6346,6 +6387,28 @@ def test_engrave_pattern():
             raise AssertionError("要擋")
         except engrave.EngraveError as e:
             assert word in str(e), str(e)
+
+
+def test_engrave_perspective_photo():
+    """第十一輪：近拍（有透視）的照片：找得到透視，圖案刻在對的地方。長方塊正面一個圓、旁邊往後斜的面靠後面一個圓。"""
+    import engrave
+    import render
+    import trimesh
+    m = trimesh.creation.box(extents=[1.6, 1.2, 2.4])
+    for _ in range(5):
+        m = m.subdivide()
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    cam = engrave.Camera(v, 48.0, 10.0, 0.3, (1.0, 0.0, 0.0), 600)
+    spot = np.array([0.8, 0.1, -0.7]) if cam.R[2][0] > 0 else np.array([-0.8, 0.1, -0.7])
+    fid, dep = render._raster(cam(v), f, 600, with_depth=True)
+    lum = np.full(fid.shape, 210, np.uint8)
+    lum[fid >= 0] = np.where(np.linalg.norm(v[f].mean(1) - spot, axis=1) < 0.13, 20, np.where(np.abs(m.face_normals[:, 2]) > 0.5, 220, 205))[fid[fid >= 0]]
+    im = Image.merge("RGBA", [Image.fromarray(lum)] * 3 + [Image.fromarray(((fid >= 0) * 255).astype(np.uint8))])
+    out, info = engrave.engrave(m, im, "normal", 48.0, lambda *_a: None)
+    o = np.asarray(out.vertices)
+    side = (np.sign(spot[0]) * o[:, 0] < 0.8 - 0.002) & (np.sign(spot[0]) * o[:, 0] > 0.78)
+    assert info["lens"] >= 0.2 and side.sum() > 50, info
+    assert np.linalg.norm(o[side].mean(0) - spot) < 0.08, (o[side].mean(0), spot, info)
 
 
 def test_engrave_app_and_jobs():

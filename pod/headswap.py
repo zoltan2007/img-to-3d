@@ -268,9 +268,11 @@ def place(bv, bf, hv, hf, log=print):
 
 # ───────────────────────── 接合 ─────────────────────────
 
-def melt(old, head, cut, tall, hh):
+def melt(old, head, cut, tall, hh, below=None):
     """第九輪：切口往上 tall 這一段，截面從舊的（底）慢慢變成新的（頂），長頭髮、領子、脖子才不會在切口錯開一階。
-    每一層的截面變成 2D 距離場再混合：靠得近的兩個輪廓會平順地移過去；離太遠、對不上的各自收尖。回傳 manifold3d 實體。"""
+    每一層的截面變成 2D 距離場再混合：靠得近的兩個輪廓會平順地移過去；離太遠、對不上的各自收尖。
+    below：切口下面的身體（舊的下巴、髮尾已經刪掉的時候才給）：舊的截面每往上 1 只能往外長 1，不然懸空的地方會留一圈平台。
+    回傳 manifold3d 實體。"""
     import cv2
     from scipy import ndimage as nd
     from skimage import measure
@@ -303,6 +305,11 @@ def melt(old, head, cut, tall, hh):
             out[i] = cv2.resize(d, (int(size[0]), int(size[1])), interpolation=cv2.INTER_AREA) * (cell / 2)
         return out
     a, b = field(pair[0]), field(pair[1])
+    if below is not None:
+        g = below.to_mesh()
+        v = np.asarray(g.vert_properties, dtype=np.float64)[:, :3]
+        base = field([_loops(v, np.asarray(g.tri_verts), cut - 2e-3 * hh)] * len(ys))[0]
+        a = np.maximum(a, base[None] - np.maximum(ys - cut, 0).astype(np.float32)[:, None, None])
     t = np.clip((ys - cut) / tall, 0, 1)
     t = (t * t * (3 - 2 * t)).astype(np.float32)[:, None, None]
     end = lambda q: hh * (0.04 * q + 0.3 * q ** 4)
@@ -350,13 +357,6 @@ def join(body, head, face, log=print, chin=None):
     if old.volume() > 6 * head.volume():
         raise SwapError("切下來的那一塊比頭大太多（大概連到旁邊的東西了），不敢切。")
     keep = [p for i, p in enumerate(parts) if i != k]
-    mid = None
-    if chin is not None:
-        tall = float(np.clip(chin - cut, MELT[0] * s[1], MELT[1] * s[1]))
-        try:
-            mid = melt(old, head, cut, tall, float(s[1]))
-        except Exception as e:   # noqa: BLE001 — 漸變做不出來就用原本的接法
-            log("頭單獨重做：漸變接合沒做（%r），改用原本的接法" % e)
     # 舊頭髮垂到切口下面的髮尾：切口下一層薄片裡、脖子外面、碰不到薄片底部的，刪掉
     nh = hv[hv[:, 1] < lo[1] + 0.06 * s[1]]
     nc = (nh.min(0) + nh.max(0)) / 2.0
@@ -365,11 +365,7 @@ def join(body, head, face, log=print, chin=None):
     shi[1], slo[1] = cut, cut - SLAB * s[1]
     cyl = m3.Manifold.cylinder(float(shi[1] - slo[1]) * 1.02, nr, nr, 64).rotate([-90, 0, 0]).translate(
         [float(nc[0]), float(slo[1] - 0.01 * (shi[1] - slo[1])), float(nc[2])])
-    if mid is not None:                                    # 舊頭髮會接到新的，不用刪髮尾；頭只要漸變那段以上的
-        whole = head
-        head = m3.Manifold.batch_boolean([head ^ _box([lo[0] - 9, cut + tall, lo[2] - 9], hi + 9), mid], add)
-        shi[1] = slo[1] + 1e-6 * s[1]
-    zone, rest = rest.split(_box(slo, shi) - cyl) if mid is None else (m3.Manifold(), rest)
+    zone, rest = rest.split(_box(slo, shi) - cyl)
     tree, eps, back, gone = cKDTree(foot), 1e-3 * s[1], [], 0
     for p in zone.decompose():
         pv = verts(p)
@@ -378,6 +374,17 @@ def join(body, head, face, log=print, chin=None):
             back.append(p)
         else:
             gone += 1
+    mid = None
+    if chin is not None:
+        tall = float(np.clip(chin - cut, MELT[0] * s[1], MELT[1] * s[1]))
+        try:
+            mid = melt(old, head, cut, tall, float(s[1]),
+                       m3.Manifold.batch_boolean([rest] + back, add) if gone else None)
+        except Exception as e:   # noqa: BLE001 — 漸變做不出來就用原本的接法
+            log("頭單獨重做：漸變接合沒做（%r），改用原本的接法" % e)
+    whole = head
+    if mid is not None:                                    # 頭只要漸變那段以上的
+        head = m3.Manifold.batch_boolean([head ^ _box([lo[0] - 9, cut + tall, lo[2] - 9], hi + 9), mid], add)
     out = m3.Manifold.batch_boolean([rest, head] + back + keep, add)
     ps = sorted(out.decompose(), key=lambda p: -p.volume())
     total = sum(p.volume() for p in ps)
@@ -638,12 +645,13 @@ def swap(body, cb, head, ch, off, face_px, log=print, chin_px=None):
     if face is None:
         raise SwapError("照片上臉的位置，模型上沒有東西。")
     sb, sh = solid(bv, bf, "身體"), solid(hv, hf, "頭")
-    out, info = join(sb, sh, face, log)
-    if chin_px is not None and not info["tips"]:           # 長頭髮、領子一路往下連：漸變接才不會錯開一階
-        try:                                               # 有髮尾 = 短髮垂在脖子旁邊：漸變會把舊的髮尾留成一圈疙瘩
-            out, info = join(sb, sh, face, log, -float(chin_px))
-        except SwapError as e:
-            log("頭單獨重做：漸變接合不行（%s），用原本的接法" % e)
+    try:                                                   # 長頭髮、領子一路往下連：漸變接才不會錯開一階
+        out, info = join(sb, sh, face, log, None if chin_px is None else -float(chin_px))
+    except SwapError as e:
+        if chin_px is None:
+            raise
+        log("頭單獨重做：漸變接合不行（%s），用原本的接法" % e)
+        out, info = join(sb, sh, face, log)
     try:
         out = band(out, hv, log) if info["melt"] is None else out
     except Exception as e:   # noqa: BLE001 — 斜坡只是好看，做不出來就算了

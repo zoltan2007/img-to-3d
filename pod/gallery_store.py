@@ -36,7 +36,7 @@ TPE = timezone(timedelta(hours=8), "Asia/Taipei")   # 台灣沒有日光節約�
 ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{3}$")
 OLD_RE = re.compile(r"^(\d{8}-\d{6})(.*)$")
 SCHEMA = 1
-APP_VERSION = "2026-12-25.1"
+APP_VERSION = "2026-12-25.2"
 
 MODEL_LABELS = {
     "triposg": "TripoSG",

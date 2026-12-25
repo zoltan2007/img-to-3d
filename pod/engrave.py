@@ -31,8 +31,100 @@ THICK = 0.25
 ALIGN = True
 
 
+INSIDE = 1.0            # 選角度和透視時，裡面線條的份量（跟輪廓疊合比）
+LENS = (0.0, 0.1, 0.2, 0.3, 0.4)    # 試這幾種透視（1／相機距離，以模型半徑計；0 = 沒有透視）
+
+
 class EngraveError(Exception):
     """不能刻，字直接給人看。"""
+
+
+class Camera:
+    """有透視的相機：畫面 n×n，跟 score 的照片同一個格子。近拍的照片近大遠小，只用正交投影裡面會差好幾個百分點。"""
+
+    def __init__(self, ref, az, el, lens, tf, n):
+        self.ref, self.az, self.el, self.lens, self.tf, self.n = ref, az, el, lens, tf, n
+        self.project, self.c, self.rad, self.R = render._camera(ref, az, el, n, margin=0.04)
+
+    def raw(self, p):
+        q = self.project(p)
+        w = 1.0 / (1.0 - self.lens * np.minimum(q[:, 2], 1.0))
+        q[:, 0], q[:, 1] = (q[:, 0] - self.n / 2) * w + self.n / 2, (q[:, 1] - self.n / 2) * w + self.n / 2
+        return q
+
+    def __call__(self, p):
+        q, (s, tx, ty) = self.raw(p), self.tf
+        q[:, 0], q[:, 1] = q[:, 0] * s + tx, q[:, 1] * s + ty
+        return q
+
+    def scaled(self, n):
+        k = n / float(self.n)
+        return Camera(self.ref, self.az, self.el, self.lens, (self.tf[0], self.tf[1] * k, self.tf[2] * k), n)
+
+    def toward(self, p):
+        """每個點往相機的方向（單位向量）。"""
+        if not self.lens:
+            return np.broadcast_to(self.R[2], p.shape)
+        d = self.c + self.R[2] * self.rad / self.lens - p
+        return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+def find_camera(P, lum, v, f, az, el):
+    """從評分找到的方向開始，一起找方向和透視。P、lum：照片的遮罩、亮度。回傳 Camera（.iou：疊合多少）。"""
+    n = len(P)
+    ys, xs = np.nonzero(P)
+
+    def fit(az, el, lens):
+        cam = Camera(v, az, el, lens, (1.0, 0.0, 0.0), n)
+        q = cam.raw(v)
+        lo, hi = q[:, :2].min(0), q[:, :2].max(0)
+        s = float((np.ptp(xs) + np.ptp(ys) + 2) / max(float((hi - lo).sum()), 1e-6))
+        cam.tf = (s, float((xs.min() + xs.max() + 1) / 2 - s * (lo[0] + hi[0]) / 2),
+                  float((ys.min() + ys.max() + 1) / 2 - s * (lo[1] + hi[1]) / 2))
+        r = render._raster(cam(v), f, n) >= 0
+        cam.iou = float((P & r).sum()) / max(float((P | r).sum()), 1.0)
+        return cam
+    mask8 = cv2.erode(P.astype(np.uint8), np.ones((5, 5), np.uint8))
+    lines = _edges(np.log(0.08 + lum), mask8, 3.0)
+
+    def inside(cam):
+        """模型的稜線跟照片的線條像不像（-1…1）：輪廓一樣好的時候，裡面對得起來的才是對的角度。"""
+        hit, nm = _normal_map(cam, v, f)
+        m = (hit & (mask8 > 0))
+        a = sum(_edges(nm[..., j], cv2.erode(hit.astype(np.uint8), np.ones((5, 5), np.uint8)), 3.0) for j in range(3))
+        return float(np.corrcoef(a[m], lines[m])[0, 1]) if m.sum() > 100 and a[m].std() > 1e-6 and lines[m].std() > 1e-6 else 0.0
+    best, top = None, 0.0
+    for lens in LENS:
+        cur = fit(az, el, lens)
+        tries = [cur]
+        for step in (4.0, 2.0, 1.0):
+            moved = True
+            while moved:
+                moved = False
+                for da, de in ((step, 0), (-step, 0), (0, step), (0, -step)):
+                    if abs(cur.az + da - az) > 12 or abs(cur.el + de - el) > 12:
+                        continue
+                    t = fit(cur.az + da, cur.el + de, lens)
+                    if t.iou > cur.iou + 1e-4:
+                        cur, moved = t, True
+                        tries.append(t)
+        for t in tries:
+            t.lines = inside(t)
+            t.good = t.iou + INSIDE * t.lines - 0.01 * lens / 0.1
+            if best is None or t.good > best.good:
+                best = t
+        if cur.iou < top - 0.03:
+            break
+        top = max(top, cur.iou)
+    return best
+
+
+def _normal_map(cam, v, f):
+    fid = render._raster(cam(v), f, cam.n)
+    t = v[f] @ cam.R.T
+    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
+    return fid >= 0, np.where((fid >= 0)[..., None], n[np.maximum(fid, 0)], 0).astype(np.float32)
 
 
 def height_map(rgba):
@@ -157,29 +249,23 @@ def engrave(mesh, rgba, level="normal", prior=0.0, log=print):
     s, tx, ty = fr["tf"]
     A = np.float32([[s * small * k, 0, tx * k], [0, s * small * k, ty * k]])
     H = cv2.warpAffine(height_map(rgba), A, (SIZE, SIZE), flags=cv2.INTER_AREA)
-    project, c, rad, R = render._camera(lv, vs["az"], vs["el"], SIZE, margin=0.04)
-    ms, mx, my = vs["tf"][0], vs["tf"][1] * k, vs["tf"][2] * k
-
-    def cam(p):
-        q = project(p)
-        q[:, 0], q[:, 1] = q[:, 0] * ms + mx, q[:, 1] * ms + my
-        return q
-    hit, _d, nm = scoring.silhouette(lv, lf, vs["az"], vs["el"], (ms, mx, my), SIZE, maps=True)
+    camera = find_camera(fr["P"], fr["gray"], lv, lf, vs["az"], vs["el"])
+    cam, rad = camera.scaled(SIZE), camera.rad
+    if H.max() < 0.05:
+        raise EngraveError("照片上沒有明顯的圖案可以刻。")
+    longest = float((v0.max(0) - v0.min(0)).max())
+    hit, nm = _normal_map(cam, lv, lf)
     lum = cv2.resize(fr["gray"].astype(np.float32), (SIZE, SIZE))
     dx, dy, blocks = align(nm, hit, np.log(0.08 + lum), cv2.resize(fr["P"].astype(np.uint8), (SIZE, SIZE)) > 0) if ALIGN else (0, 0, 0)
     gx, gy = np.meshgrid(np.arange(SIZE, dtype=np.float32), np.arange(SIZE, dtype=np.float32))
     H = cv2.remap(H, gx + np.float32(dx), gy + np.float32(dy), cv2.INTER_LINEAR)
-    if H.max() < 0.05:
-        raise EngraveError("照片上沒有明顯的圖案可以刻。")
-    longest = float((v0.max(0) - v0.min(0)).max())
-    view = R[2]
 
     def seen(v, f):
         """每個點：照片看不看得到、那裡有多厚（沿著照片方向）、朝向。"""
         q = cam(v)
         t = v[f]
         nn = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
-        front = nn @ view > 0
+        front = (nn * camera.toward(t.mean(1))).sum(1) > 0
         _i, near = render._raster(q, f[front], SIZE, with_depth=True)
         _i, back = render._raster(q, f[~front], SIZE, with_depth=True)
         ix = np.clip(q[:, :2].astype(int), 0, SIZE - 1)
@@ -187,7 +273,7 @@ def engrave(mesh, rgba, level="normal", prior=0.0, log=print):
         vn = np.zeros_like(v)
         for j in range(3):
             np.add.at(vn, f[:, j], nn)
-        face = (vn @ view) / np.maximum(np.linalg.norm(vn, axis=1), 1e-30)
+        face = (vn * camera.toward(v)).sum(1) / np.maximum(np.linalg.norm(vn, axis=1), 1e-30)
         vis = np.isfinite(near) & (near - q[:, 2] < 0.012) & (face > FACING[0])
         thick = np.where(np.isfinite(back) & np.isfinite(near), near, 0) - np.where(np.isfinite(back) & np.isfinite(near), back, 0)
         thick = np.maximum(thick, 0) * rad
@@ -209,10 +295,11 @@ def engrave(mesh, rgba, level="normal", prior=0.0, log=print):
     for _ in range(2):
         near_v = np.bincount(e[:, 0], move[e[:, 1]], len(v)) + np.bincount(e[:, 1], move[e[:, 0]], len(v))
         move = 0.5 * move + 0.5 * near_v / np.maximum(cnt, 1)
-    out = trimesh.Trimesh(v - view[None] * move[:, None], f, process=False)
+    out = trimesh.Trimesh(v - camera.toward(v) * move[:, None], f, process=False)
     if mesh.is_watertight and (not out.is_watertight or out.volume * mesh.volume <= 0):
         raise EngraveError("刻完會破掉，所以沒有刻。")
-    info = {"level": level, "az": vs["az"], "el": vs["el"], "iou": round(vs["iou"], 3), "align": [blocks, round(float(np.hypot(dx, dy).max()), 1)],
+    info = {"level": level, "az": round(camera.az, 1), "el": round(camera.el, 1), "iou": round(vs["iou"], 3),
+            "lens": camera.lens, "fit": round(camera.iou, 3), "lines": round(camera.lines, 3), "align": [blocks, round(float(np.hypot(dx, dy).max()), 1)],
             "max_pct": round(100 * float(move.max()) / longest, 3),
             "moved": int((move > 0.1 * depth * longest).sum()), "faces": len(f), "secs": round(time.time() - t0, 1)}
     log("刻上圖案：%s" % info)
