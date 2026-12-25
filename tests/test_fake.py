@@ -6514,6 +6514,17 @@ def test_tiles_cut_and_merge():
     far, near = d > 1.2 * tiles.BAND, d < 0.4 * tiles.SNAP
     assert far.sum() > 1000 and np.abs(v[far, 2] - want[far]).max() < 0.004, np.abs(v[far, 2] - want[far]).max()
     assert near.sum() > 50 and np.abs(v[near, 2] - 0.25).max() < 0.002, np.abs(v[near, 2] - 0.25).max()
+    ball = trimesh.creation.icosphere(2, 0.12)
+    for where, bad in ((0.5, True), (1.13, False)):          # 格子中間長出東西 → 抓到；長在外圍重疊的地方 → 不管
+        p = parts[0]
+        b = [p["cell"][i] if np.isfinite(p["cell"][i]) else p["box"][i] for i in range(4)]
+        i = 0 if np.isfinite(p["cell"][2]) or np.isfinite(p["cell"][0]) else 1
+        w = where if np.isfinite(p["cell"][i + 2]) else 1 - where
+        xy = [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]
+        xy[i] = b[i] + w * (b[i + 2] - b[i])
+        at = tiles._unproject(cam, [xy], 0.0)[0] * [1, 1, 0] + [0, 0, 0.6]
+        both = trimesh.util.concatenate([p["mesh"], trimesh.Trimesh(ball.vertices * (1 if bad else 0.4) + at, ball.faces)])
+        assert (tiles.drift(p["mesh"], both, cam, p["cell"])["new"] > 0.003) == bad, (where, tiles.drift(p["mesh"], both, cam, p["cell"]))
     del parts[0]["fine"]
     out, info = tiles.merge(m, cam, parts, lambda *_a: None)
     assert out.is_watertight and info["used"] == 3
@@ -6529,6 +6540,7 @@ def test_tiles_app_and_jobs():
     精修過的直接切；分過的不能再分；每一格都跑掉 → 不存；沒裝 → 說怎麼裝。"""
     import gradio as gr
     app = _ultra_app("r12-tiles")
+    drift = app.tiles.drift
     m, im = _engrave_case()
     m.apply_scale(1.98 / m.extents.max())                  # 跟生成的模型一樣大
     gid = _ff_entry(app, m, "plate")
@@ -6562,9 +6574,16 @@ def test_tiles_app_and_jobs():
         app.submit_gtiles(mid, 100)
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
         t = _meta(app, j["entries"][0])["ultra"]["tiles"]
-        assert j["status"] == "done" and t["used"] == 4 and all(x["seed"] == sd + 1 for x in t["rows"]), (j.get("error"), t)
-        count += 1
+        again = [x["seed"] == sd + 1 for x in t["rows"]]             # 東西長在格子外圍（會切掉）的不用重做
+        assert j["status"] == "done" and t["used"] == 4 and any(again), (j.get("error"), t)
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="%d,%d" % (sd, sd + 1))
+        app.submit_gtiles(mid, 100)                                 # 兩個種子都跑掉 → 那幾格用原本的
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
+        t = _meta(app, j["entries"][0])["ultra"]["tiles"]
+        assert j["status"] == "done" and [not x["kept"] for x in t["rows"]] == again and t["used"] == 4 - sum(again), t
+        count += 2
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+        app.tiles.drift = lambda *_a, **_k: {"new": 1.0, "lost": 0.0, "max": 1.0}
         app.submit_gtiles(mid, 100)
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
         assert j["kind"] == "gtiles" and j["status"] == "failed" and "每一格" in j["error"], (j["status"], j.get("error"))
@@ -6576,6 +6595,7 @@ def test_tiles_app_and_jobs():
         except gr.Error as e:
             assert "沒有裝" in _msg(e)
     finally:
+        app.tiles.drift = drift
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
 
 

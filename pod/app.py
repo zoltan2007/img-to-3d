@@ -3739,7 +3739,7 @@ def _tiles_work(job, prog):
                 if len(fine.faces) > TILE_FACES:
                     fine = simplify(fine, TILE_FACES)
                 fine.apply_transform(tiles.fit(fine, p["mesh"]))
-                dr = scoring.drift(p["mesh"], fine)
+                dr = tiles.drift(p["mesh"], fine, cam, p["cell"])
                 bad = max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > lim
                 if not bad:
                     break
@@ -3770,7 +3770,8 @@ def _tiles_work(job, prog):
     return make
 
 
-TILE_FACES = 500_000
+TILE_FACES = 800_000              # 每一格
+TILES_MAX = 1_500_000             # 拼好的一整件
 TILE_RETRY = 1
 
 
@@ -3795,7 +3796,7 @@ def tiles_make(gid, longest_mm=None, progress=None):
            "po": print_opts(longest_mm or po.get("longest_mm", 80), po.get("repair", True), po.get("flat_pct", 0)),
            "src_seed": seed, "image": None, "cut": os.path.join(d, "cutout.png"), "mesh": os.path.join(d, meta["files"]["glb"])}
     _refine_begin(job)
-    job["p"]["faces"] = FACE_MAX
+    job["p"]["faces"] = TILES_MAX
     return _refine_finish(job, _tiles_work(job, prog), prog, t0, before=lambda m: m["ultra"].update(tiles=job["tiles"]))
 
 

@@ -154,6 +154,31 @@ def fit(fine, base, n=60000):
     return T
 
 
+def drift(part, fine, cam, cell, n=60000):
+    """這一格有沒有跑掉（跟 score.drift 同一種數字），只看格子自己的範圍：外圍重疊的地方拼的時候會切掉，長出東西也沒關係。"""
+    from scipy.spatial import cKDTree
+    size = float(part.extents.max())
+    a, b = (np.asarray(trimesh.sample.sample_surface(m, n, seed=k)[0]) for k, m in enumerate((part, fine)))
+    out, top = {}, 0.0
+    for name, x, y in (("new", b, a), ("lost", a, b)):
+        q = cam(x)
+        d = cKDTree(y).query(x[(q[:, 0] > cell[0]) & (q[:, 0] < cell[2]) & (q[:, 1] > cell[1]) & (q[:, 1] < cell[3])])[0] / size
+        out[name] = round(float((d > scoring.DRIFT_FAR).mean()), 4) if len(d) else 1.0
+        top = max(top, float(d.max())) if len(d) else top
+    return dict(out, max=round(top, 4))
+
+
+def _to_cut(v, pts, spots, c, unit):
+    """每個點離「真的被切到的表面」多遠（畫面的格子）。只看切線的話，切線延長過去、旁邊其實是空的地方也會被撫平。"""
+    from scipy.spatial import cKDTree
+    x, y = spots[:, 0], spots[:, 1]
+    inx, iny = (x > c[0] - 1) & (x < c[2] + 1), (y > c[1] - 1) & (y < c[3] + 1)
+    on = (inx & iny) & ((np.abs(x - c[0]) < 0.7) | (np.abs(x - c[2]) < 0.7) | (np.abs(y - c[1]) < 0.7) | (np.abs(y - c[3]) < 0.7))
+    if not on.any():
+        return np.full(len(v), np.inf)
+    return cKDTree(pts[on]).query(v, workers=-1)[0] * unit
+
+
 def _tame(m, whole, w_wide, w_near, reach):
     """那一格的網格 m：靠近切線的地方推到整件的表面 whole=(tree, 點, 法線) 上。w_wide、w_near：每個點的份量。"""
     v, f = np.asarray(m.vertices, np.float64).copy(), np.asarray(m.faces)
@@ -204,15 +229,15 @@ def merge(mesh, cam, tiles, log=print):
     body = headswap.solid(mesh.vertices, mesh.faces)
     z = cam.raw(np.asarray(mesh.vertices))[:, 2]
     z = (z.min() - 0.1, z.max() + 0.1)
-    far = 4.0 * cam.n
+    far, spots = 4.0 * cam.n, cam(whole[1])
+    unit = float(np.linalg.norm(cam(cam.c[None] + cam.R[0] * cam.rad)[0, :2] - cam(cam.c[None])[0, :2])) / cam.rad     # 模型的 1 是畫面上的幾格
     out, used = None, 0
     for t in tiles:
         c = [float(np.clip(x, -far, far)) for x in t["cell"]]
         solid = body
         if t.get("fine") is not None:
             m = trimesh.Trimesh(t["fine"].vertices, t["fine"].faces, process=True)
-            q = cam(np.asarray(m.vertices))
-            d = np.min(np.abs(np.c_[q[:, 0] - c[0], q[:, 0] - c[2], q[:, 1] - c[1], q[:, 1] - c[3]]), axis=1) / side(t["box"])
+            d = _to_cut(np.asarray(m.vertices), whole[1], spots, c, unit) / side(t["box"])
             ramp = [np.clip((hi - d) / (hi - lo), 0, 1) for lo, hi in ((SNAP, BAND), (0.4 * SNAP, 2 * SNAP))]
             try:
                 solid = headswap.solid(_tame(m, whole, *[r * r * (3 - 2 * r) for r in ramp], REACH * longest), m.faces, "這一格")
