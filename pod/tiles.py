@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""第十二輪：分格精修。照片放大切成幾格，每一格跟模型上對應的那一塊一起再精修一次，最後把細節搬回整件。
+"""第十二輪：分格精修。照片放大切成幾格，每一格跟模型上對應的那一塊一起再精修一次，最後拼回一整件。
 
 二次精修一次只能用固定數量的格子描述整件（128 格），所以東西越大、每個細節分到的越少。切成幾塊各做一次，每一塊都用得到全部的格子。
 - 每一格不是從零生成：把整件模型的那一塊當底，所以位置、厚度本來就對得起來。
-- 拼回去不切也不黏：整件的表面切細，每個點移到那一格做出來的表面上；格子重疊的地方兩邊慢慢過渡。
-  所以沒有接縫，原本封閉的還是封閉。
+- 切線挑照片上線條少的地方，盡量不要切過臉。
+- 拼回去：格子中間直接用那一格做出來的表面；靠近切線的地方慢慢推回整件原本的表面。兩邊在切線上都等於原本那件，
+  所以接起來沒有階梯。（試過「把整件的表面移到格子的表面上」：細節變糊，鞋帶這種地方會扯破。）
 - 不能再整件精修一次：整件的格子比較粗，會把分格做出來的細節洗掉。
 """
+import cv2
 import numpy as np
 import trimesh
 from PIL import Image
@@ -17,11 +19,11 @@ import score as scoring
 
 CELLS = 4               # 大約切成幾格
 OVER = 0.18             # 每一格往外多拿多少（格子邊長的幾分之幾），重疊的地方用來過渡
-FULL = 0.05             # 離自己的格子這麼遠以內完全用這一格的結果
-MIN_COVER = 0.03        # 格子裡主體不到這麼多就不做
-REACH = 0.015           # 表面最多移動多少（整件最長邊的幾分之幾）
-EDGE = 1.0 / 560
-MAX_FACES = 1_500_000
+BAND = 0.16             # 離切線這麼近（格子邊長的幾分之幾）開始推回原本的表面
+SNAP = 0.03             # 這麼近就完全貼上去
+MIN_COVER = 0.002       # 格子裡的主體不到整件的這麼多就不切
+REACH = 0.02            # 表面最多推多少（整件最長邊的幾分之幾）
+LOSS = 0.01             # 拼完掉下來的碎塊最多這麼多
 
 
 class TileError(Exception):
@@ -38,18 +40,37 @@ def frame(mesh, rgba, prior=0.0):
     return fr, engrave.find_camera(fr["P"], fr["gray"], v, f, vs["az"], vs["el"])
 
 
-def layout(P, cells=CELLS):
-    """照片的遮罩 → [(x0, y0, x1, y1)]：把主體的框切成接近正方形的格子（不含重疊）。"""
-    ys, xs = np.nonzero(P)
-    x0, x1, y0, y1 = xs.min(), xs.max() + 1.0, ys.min(), ys.max() + 1.0
-    side = np.sqrt((x1 - x0) * (y1 - y0) / cells)
-    nx, ny = max(1, int(round((x1 - x0) / side))), max(1, int(round((y1 - y0) / side)))
-    out = []
-    for r in range(ny):
-        for c in range(nx):
-            b = (x0 + (x1 - x0) * c / nx, y0 + (y1 - y0) * r / ny, x0 + (x1 - x0) * (c + 1) / nx, y0 + (y1 - y0) * (r + 1) / ny)
-            if P[int(b[1]):int(np.ceil(b[3])), int(b[0]):int(np.ceil(b[2]))].mean() > MIN_COVER:
-                out.append(b)
+def layout(P, gray, cells=CELLS):
+    """照片的遮罩、亮度 → [{"cell": 這一格的範圍（外側是無限遠）, "box": 主體在裡面的框}]，(x0, y0, x1, y1)。
+    每次把最大的一格從長的那邊切開；切在線條最少的地方。"""
+    g = cv2.GaussianBlur(np.log(0.08 + gray.astype(np.float32)), (0, 0), 1.5)
+    busy = (np.minimum(np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)), 1.0) + 0.08) * P
+
+    def make(c):
+        x0, y0 = (int(max(0, t)) for t in c[:2])
+        x1, y1 = (int(min(P.shape[0], t)) for t in c[2:])
+        ys, xs = np.nonzero(P[y0:y1, x0:x1])
+        if len(xs) < MIN_COVER * P.sum():
+            return None
+        return {"cell": c, "box": (float(x0 + xs.min()), float(y0 + ys.min()), float(x0 + xs.max() + 1), float(y0 + ys.max() + 1))}
+    big = float("inf")
+    out = [make((-big, -big, big, big))]
+    while len(out) < cells:
+        out.sort(key=lambda t: -(t["box"][2] - t["box"][0]) * (t["box"][3] - t["box"][1]))
+        x0, y0, x1, y1 = b = out[0]["box"]
+        ax = 0 if x1 - x0 >= y1 - y0 else 1
+        lo, hi = b[ax], b[ax + 2]
+        line = busy[int(y0):int(y1), int(x0):int(x1)].sum(ax)
+        line = cv2.GaussianBlur(line.reshape(1, -1).astype(np.float32), (0, 0), 0.02 * (hi - lo))[0]
+        t = np.arange(len(line)) / float(len(line))
+        ok = (t > 0.3) & (t < 0.7)
+        k = lo + int(np.argmin(np.where(ok, line * (1 + 2 * np.abs(t - 0.5)), np.inf)))
+        a, c = list(out[0]["cell"]), list(out[0]["cell"])
+        a[ax + 2], c[ax] = k, k
+        two = [make(tuple(a)), make(tuple(c))]
+        if None in two:
+            break
+        out[0:1] = two
     return out
 
 
@@ -63,54 +84,41 @@ def _unproject(cam, xy, z):
     return np.linalg.solve(A, (q - o).T).T
 
 
+def side(b):
+    return max(b[2] - b[0], b[3] - b[1])
+
+
 def grow(b):
-    p = OVER * max(b[2] - b[0], b[3] - b[1])
+    p = OVER * side(b)
     return b[0] - p, b[1] - p, b[2] + p, b[3] + p
 
 
+def prism(cam, r, z):
+    """畫面上的長方形 r、深度 z=(近, 遠) → 模型上的那一條柱子（manifold）。"""
+    xy = [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])]
+    hull = trimesh.convex.convex_hull(np.vstack([_unproject(cam, xy, z[0] - 0.02), _unproject(cam, xy, z[1] + 0.02)]))
+    return headswap.solid(hull.vertices, hull.faces, "格子")
+
+
 def cut(mesh, rgba, fr, cam, cells=CELLS):
-    """→ [{"box", "image": 那一格的照片（正方形、原圖的解析度）, "mesh": 模型的那一塊}]"""
+    """→ [{"cell", "box", "image": 那一格的照片（正方形、原圖的解析度）, "mesh": 模型的那一塊}]"""
     body = headswap.solid(mesh.vertices, mesh.faces)
     z = cam.raw(np.asarray(mesh.vertices))[:, 2]
     small = min(1.0, 1024.0 / max(rgba.size))
     s, tx, ty = fr["tf"]
-    boxes = layout(fr["P"], cells)
-    if len(boxes) < 2:
+    tiles = layout(fr["P"], fr["gray"], cells)
+    if len(tiles) < 2:
         raise TileError("這件東西太小，不用分格。")
-    out = []
-    for b in boxes:
-        x0, y0, x1, y1 = grow(b)
-        xy = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-        hull = trimesh.convex.convex_hull(np.vstack([_unproject(cam, xy, z.min() - 0.02), _unproject(cam, xy, z.max() + 0.02)]))
-        part = body ^ headswap.solid(hull.vertices, hull.faces, "格子")
-        if part.volume() < 1e-4 * body.volume():
-            continue
-        g = part.to_mesh()
-        px = [(x0 - tx) / (s * small), (y0 - ty) / (s * small), (x1 - tx) / (s * small), (y1 - ty) / (s * small)]
-        crop = rgba.convert("RGBA").crop([int(round(t)) for t in px])
-        side = max(crop.size)
-        im = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-        im.paste(crop, ((side - crop.width) // 2, (side - crop.height) // 2))
-        if side < 1024:
-            im = im.resize((1024, 1024), Image.LANCZOS)
-        out.append({"box": b, "image": im,
-                    "mesh": trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=True)})
-    return out
-
-
-def weight(q, b):
-    """畫面上的點在這一格的份量：格子裡面 1，到重疊的外緣變 0。"""
-    side = max(b[2] - b[0], b[3] - b[1])
-    d = np.max(np.c_[b[0] - q[:, 0], q[:, 0] - b[2], b[1] - q[:, 1], q[:, 1] - b[3], np.zeros(len(q))], axis=1) / side
-    t = np.clip((0.85 * OVER - d) / (0.85 * OVER - FULL * OVER), 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def _normals(v, f):
-    t = v[f]
-    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
-    out = np.stack([np.bincount(f.ravel(), np.repeat(n[:, j], 3), len(v)) for j in range(3)], axis=1)
-    return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-30)
+    for t in tiles:
+        r = grow(t["box"])
+        g = (body ^ prism(cam, r, (z.min(), z.max()))).to_mesh()
+        crop = rgba.convert("RGBA").crop([int(round((r[i] - (tx, ty)[i % 2]) / (s * small))) for i in range(4)])
+        w = max(crop.size)
+        im = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+        im.paste(crop, ((w - crop.width) // 2, (w - crop.height) // 2))
+        t["image"] = im.resize((1024, 1024), Image.LANCZOS) if w < 1024 else im
+        t["mesh"] = trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=True)
+    return tiles
 
 
 def fit(fine, base, n=60000):
@@ -144,54 +152,79 @@ def fit(fine, base, n=60000):
     return T
 
 
-def merge(mesh, cam, parts, log=print):
-    """parts：[{"box", "fine": 那一格精修過的網格（已經對回模型座標）}]。回傳 (新網格, info)。"""
-    from scipy.spatial import cKDTree
-    v, f = np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces, np.int64)
-    longest = float(np.ptp(v, axis=0).max())
-    for _ in range(4):
-        v2, f2 = engrave.split(v, f, np.ones(len(v), bool), EDGE * longest)
-        if len(f2) == len(f) or len(f2) > MAX_FACES:
-            break
-        v, f = v2, f2
-    q = cam(v)
-    W = np.stack([weight(q, p["box"]) for p in parts], axis=1)
-    W /= np.maximum(W.sum(1, keepdims=True), 1.0)
-    surf = []
-    for p in parts:
-        pts, fi = trimesh.sample.sample_surface(p["fine"], 1_200_000, seed=0)
-        surf.append((cKDTree(pts), np.asarray(pts), np.asarray(p["fine"].face_normals)[fi]))
-    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+def _tame(m, whole, w_wide, w_near, reach):
+    """那一格的網格 m：靠近切線的地方推到整件的表面 whole=(tree, 點, 法線) 上。w_wide、w_near：每個點的份量。"""
+    v, f = np.asarray(m.vertices, np.float64).copy(), np.asarray(m.faces)
+    tree, pts, nrm = whole
+    e = np.asarray(m.edges_unique)
     cnt = np.maximum(np.bincount(e.ravel(), minlength=len(v)), 1)
+    for w, rounds in ((w_wide, 14), (w_near, 3), (w_near, 0)):
+        idx = np.nonzero(w > 0)[0]
+        if not len(idx):
+            return v
+        n = trimesh.Trimesh(v, f, process=False).vertex_normals
+        dist, j = tree.query(v[idx], distance_upper_bound=reach, workers=-1)
+        ok = np.isfinite(dist)
+        j = np.where(ok, j, 0)
+        ok &= (nrm[j] * n[idx]).sum(1) > 0.3
+        d = np.zeros((len(v), 4))
+        d[idx[ok]] = np.c_[((pts[j] - v[idx]) * nrm[j]).sum(1, keepdims=True) * nrm[j], np.ones(len(idx))][ok]
+        for _ in range(rounds):                             # 整片一起慢慢移，不會把面扯破
+            near = np.stack([np.bincount(e[:, 0], d[e[:, 1], k], len(v)) + np.bincount(e[:, 1], d[e[:, 0], k], len(v))
+                             for k in range(4)], axis=1) / cnt[:, None]
+            d = 0.5 * d + 0.5 * near
+        v = v + d[:, :3] / np.maximum(d[:, 3:], 0.15) * np.clip(d[:, 3:] * 1.5, 0, 1) * w[:, None]
+    return v
 
-    def spread(x):
-        return np.stack([np.bincount(e[:, 0], x[e[:, 1], j], len(v)) + np.bincount(e[:, 1], x[e[:, 0], j], len(v))
-                         for j in range(x.shape[1])], axis=1) / cnt[:, None]
-    start, hit = v, 0.0
-    for step in range(4):                                   # 先整片一起慢慢移，最後才放手讓每個點各自貼上去
-        n, d = _normals(v, f), np.zeros((len(v), 4))
-        for i, (tree, pts, nrm) in enumerate(surf):
-            idx = np.nonzero(W[:, i] > 0)[0]
-            dist, j = tree.query(v[idx], distance_upper_bound=REACH * longest, workers=-1)
-            ok = np.isfinite(dist)
-            j = np.where(ok, j, 0)
-            ok &= (nrm[j] * n[idx]).sum(1) > 0.3
-            along = ((pts[j] - v[idx]) * nrm[j]).sum(1, keepdims=True) * nrm[j]
-            d[idx] += np.c_[along, np.ones(len(idx))] * (ok * W[idx, i])[:, None]
-        own, m = d[:, 3:] > 0, d.copy()
-        for _ in range((12, 5, 2, 1)[step]):
-            m = 0.5 * m + 0.5 * spread(m)
-        mv = m[:, :3] / np.maximum(m[:, 3:], 0.15)
-        if step >= 2:
-            mv = np.where(own, d[:, :3], mv * W.sum(1, keepdims=True))
-        else:
-            mv = mv * W.sum(1, keepdims=True)
-        hit = float(own.mean())
-        v = v + mv
-    out = trimesh.Trimesh(v, f, process=False)
-    if mesh.is_watertight and (not out.is_watertight or out.volume * mesh.volume <= 0):
-        raise TileError("拼回去之後會破掉，所以沒有用分格的結果。")
-    far = np.linalg.norm(v - start, axis=1) / longest
-    info = {"tiles": len(parts), "faces": len(f), "hit": round(hit, 3), "moved_pct": [round(100 * float(np.quantile(far, t)), 3) for t in (.5, .95, 1)]}
+
+def _sweep(solid, small=1e-3):
+    """清掉切線附近的碎屑（體積不到最大那塊的 small）。原本就分開的大塊、裡面的空洞留著。回傳 (網格, 丟掉的體積比例, 幾塊)。
+    （manifold 的 decompose 在碎屑很多的時候要跑好幾分鐘，所以自己算。）"""
+    import scipy.sparse as sp
+    from scipy.sparse.csgraph import connected_components
+    g = solid.to_mesh()
+    v, f = np.asarray(g.vert_properties, np.float64)[:, :3], np.asarray(g.tri_verts, np.int64)
+    n, lab = connected_components(sp.coo_matrix((np.ones(2 * len(f)), (f[:, [0, 1]].ravel(), f[:, [1, 2]].ravel())), (len(v), len(v))), directed=False)
+    t = v[f]
+    vol = np.bincount(lab[f[:, 0]], np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])) / 6.0, n)
+    keep = np.abs(vol) >= small * np.abs(vol).max()
+    m = trimesh.Trimesh(v, f[keep[lab[f[:, 0]]]], process=False)
+    m.remove_unreferenced_vertices()
+    return m, float(np.abs(vol[~keep]).sum() / np.abs(vol).sum()), int((~keep).sum())
+
+
+def merge(mesh, cam, tiles, log=print):
+    """tiles：cut() 的結果，每一格多一個 "fine"：精修過、對回模型座標、封閉的網格（沒有 → 那一格用原本的）。回傳 (新網格, info)。"""
+    from scipy.spatial import cKDTree
+    longest = float(mesh.extents.max())
+    pts, fi = trimesh.sample.sample_surface(mesh, 1_500_000, seed=0)
+    whole = (cKDTree(pts), np.asarray(pts), np.asarray(mesh.face_normals)[fi])
+    body = headswap.solid(mesh.vertices, mesh.faces)
+    z = cam.raw(np.asarray(mesh.vertices))[:, 2]
+    z = (z.min() - 0.1, z.max() + 0.1)
+    far = 4.0 * cam.n
+    out, used = None, 0
+    for t in tiles:
+        c = [float(np.clip(x, -far, far)) for x in t["cell"]]
+        solid = body
+        if t.get("fine") is not None:
+            m = trimesh.Trimesh(t["fine"].vertices, t["fine"].faces, process=True)
+            q = cam(np.asarray(m.vertices))
+            d = np.min(np.abs(np.c_[q[:, 0] - c[0], q[:, 0] - c[2], q[:, 1] - c[1], q[:, 1] - c[3]]), axis=1) / side(t["box"])
+            ramp = [np.clip((hi - d) / (hi - lo), 0, 1) for lo, hi in ((SNAP, BAND), (0.4 * SNAP, 2 * SNAP))]
+            try:
+                solid = headswap.solid(_tame(m, whole, *[r * r * (3 - 2 * r) for r in ramp], REACH * longest), m.faces, "這一格")
+                used += 1
+            except headswap.SwapError as e:
+                log("分格精修：有一格拼不回去（%s），用原本的" % e)
+        part = solid ^ prism(cam, c, z)
+        out = part if out is None else out + part
+    if not used:
+        raise TileError("每一格都拼不回去。")
+    new, lost, crumbs = _sweep(out)
+    if lost > LOSS:
+        raise TileError("拼回去之後散成好幾塊，所以沒有用分格的結果。")
+    info = {"tiles": len(tiles), "used": used, "faces": len(new.faces), "crumbs": crumbs, "lost_pct": round(100 * lost, 3),
+            "volume": round(out.volume() / body.volume(), 4)}
     log("分格精修：%s" % info)
-    return out, info
+    return new, info

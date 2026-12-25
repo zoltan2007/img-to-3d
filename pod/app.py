@@ -51,6 +51,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import autoopt                  # noqa: E402
 import engrave                  # noqa: E402
+import tiles                    # noqa: E402
 import facefix                  # noqa: E402
 import facepick
 import headswap
@@ -2261,6 +2262,10 @@ def ultra_md_line(meta):
     if u.get("face"):
         fc = u["face"]
         bits.append("臉試了 %d 次，用的是第 %d 個（種子 %s）" % (fc["n"], fc["index"] + 1, fc["picked"]))
+    if u.get("tiles"):
+        s = s.replace("二次精修（超細）", "分格精修", 1)
+        bits.append("切 %d 格，用了 %d 格%s" % (u["tiles"]["tiles"], u["tiles"]["used"], "" if u["tiles"]["tiles"] == u["tiles"]["used"]
+                                            else "（其他的跑掉了，用原本的）"))
     if u.get("image") == "flattened":
         bits.append("用的是抹平臉上彩繪的照片")
     if u.get("lowered") == "oom":
@@ -3668,6 +3673,165 @@ def submit_gengrave(gid, level, mm):
     return _accepted("gengrave", _engrave_check(gid) + "（%s）" % gid, {"gid": gid, "level": level, "mm": mm})
 
 
+# ───────────────────────── 第十二輪：分格精修（照片放大切成幾格，一格一格精修，再拼回一整件） ─────────────────────────
+
+TILES_ABOUT = ("照片放大、切成 %d 格，每一格跟模型上那一塊一起再精修一次，最後拼回一整件。字、商標、手、衣服這種小地方會更清楚。"
+               "\n\n- 要整張顯卡，時間是一般二次精修的好幾倍\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
+               "\n- 某一格跑掉（憑空長出東西）就用原本的，不會壞掉整件" % tiles.CELLS)
+
+
+def can_tiles(meta, d=None):
+    """「分格精修」能不能用在這一筆。回傳 (可以?, 原因)。"""
+    if not meta:
+        return False, "找不到這筆作品"
+    if (meta.get("ultra") or {}).get("tiles"):
+        return False, "這件已經分格精修過了"
+    if meta.get("engrave"):
+        return False, "這件刻過圖案了：先分格精修，再刻圖案"
+    if (meta.get("params") or {}).get("preset") == "draft":
+        return False, "草稿太粗，先用精細模式重做再分格精修"
+    pr = dict(meta.get("params") or {})
+    if pr.get("preset") == "ultra":
+        pr["preset"] = "fine"
+    ok, why = can_ultra(dict(meta, params=pr), d)
+    return ok, why.replace("二次精修", "分格精修")
+
+
+def tiles_plan_md(meta):
+    if not REFINE_OK:
+        return ULTRA_MISSING
+    n = tiles.CELLS + (0 if (meta.get("params") or {}).get("preset") == "ultra" else 1)
+    secs = n * ultra_typical()[0]
+    return "要跑 %d 次精修，約 %d 分鐘%s。可以離開網頁，做好會通知。" % (n, max(1, round(secs / 60.0)), _cost_md(secs))
+
+
+def _tiles_work(job, prog):
+    """回傳 make(raw_ply)：切格 → 每一格精修 → 拼回。給 _refine_finish 用。"""
+    def make(out):
+        nd, t0 = job["nd"], time.time()
+        whole = load_glb(job["mesh"])
+        rgba = Image.open(job["cut"]).convert("RGBA")
+        stage(prog, 0.02, 1, "找照片的角度、切格子")
+        try:
+            fr, cam = tiles.frame(whole, rgba, scoring.prior_for(job["meta"].get("model")))
+            parts = tiles.cut(whole, rgba, fr, cam)
+        except (tiles.TileError, headswap.SwapError) as e:
+            raise gr.Error(str(e)) from None
+        stages, used, lowered, peak = {"cut": round(time.time() - t0, 2)}, dict(job["settings"]), None, 0.0
+        lim = float((score_cfg() or scoring.DEFAULTS).get("guard_drift", scoring.DEFAULTS["guard_drift"]))
+        rows = []
+        for i, p in enumerate(parts):
+            lo = 0.05 + 0.65 * i / len(parts)
+            name = "第 %d／%d 格" % (i + 1, len(parts))
+            base = os.path.join(nd, "tile")
+            p["mesh"].export(base + ".glb")
+            p["image"].save(base + ".png")
+            r, st, low, sg = _call_refiner(
+                "run", prog, used, job["note"], image=base + ".png", mesh=base + ".glb", out=base + ".ply", seed=job["seed"],
+                show=lambda f, desc="", lo=lo, name=name: stage(prog, lo + 0.65 / len(parts) * float(f), 3, "%s：%s" % (name, desc or "精修中")))
+            used, lowered, peak = st, lowered or low, max(peak, float(r.get("vram_peak_gb") or 0))
+            for k, x in sg.items():
+                stages[k] = round(stages.get(k, 0) + x, 2)
+            fine = trimesh.load(base + ".ply", force="mesh", process=False)
+            if len(fine.faces) > TILE_FACES:
+                fine = simplify(fine, TILE_FACES)
+            fine.apply_transform(tiles.fit(fine, p["mesh"]))
+            try:
+                headswap.solid(fine.vertices, fine.faces)
+            except headswap.SwapError:                      # 精修的輸出有時候有破洞
+                fine, _r = pp.repair(fine, faces_cap=TILE_FACES, log=log)
+            dr = scoring.drift(p["mesh"], fine)
+            bad = max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > lim
+            rows.append({"box": [round(x, 1) for x in p["box"]], "secs": r.get("secs"), "drift": dr, "kept": not bad})
+            if bad:
+                log("分格精修：%s跑掉了（%s），這一格用原本的" % (name, dr))
+            else:
+                p["fine"] = fine
+            for ext in (".glb", ".png", ".ply"):
+                if os.path.exists(base + ext):
+                    os.remove(base + ext)
+        if not any(x["kept"] for x in rows):
+            raise gr.Error("每一格精修都跑掉了（憑空長出東西），所以沒有存。原本那件還在。", duration=None)
+        stage(prog, 0.72, 4, "把每一格拼回去")
+        t1 = time.time()
+        try:
+            new, info = tiles.merge(whole, cam, parts, log)
+        except (tiles.TileError, headswap.SwapError) as e:
+            raise gr.Error(str(e)) from None
+        stages["merge"] = round(time.time() - t1, 2)
+        new.export(out)
+        job["tiles"] = dict(info, rows=rows, lens=cam.lens)
+        return ({"n_faces_raw": len(new.faces), "watertight_raw": bool(new.is_watertight), "secs": round(sum(x["secs"] or 0 for x in rows), 1),
+                 "vram_peak_gb": peak or None}, used, lowered, stages)
+    return make
+
+
+TILE_FACES = 500_000
+
+
+def tiles_make(gid, longest_mm=None, progress=None):
+    """分格精修。回傳跟 refine_ultra 一樣的 (預覽, 檔案, 說明, 新 id, verdict)。"""
+    d, meta, _ = _detail(gid)
+    if not REFINE_OK:
+        raise gr.Error("二次精修（超細）這台沒有裝：在電腦重跑 start.ps1")
+    ok, why = can_tiles(meta, d)
+    if not ok:
+        raise gr.Error(why)
+    prog, t0 = progress or (lambda *a, **k: None), time.time()
+    if (meta.get("params") or {}).get("preset") != "ultra":
+        first = refine_retry(gid, longest_mm, progress)
+        if first[4] == "better":                            # 沒過的話就直接從原本那件切
+            gid = first[3]
+            d, meta, _ = _detail(gid)
+    pr, po = dict(meta.get("params") or {}), dict(meta.get("print_opts") or {})
+    settings, note = refine_settings()
+    seed = int(pr.get("seed", 0) or 0)
+    job = {"gid": gid, "d": d, "meta": meta, "pr": pr, "settings": settings, "note": note, "engine": "ultrashape", "seed": seed,
+           "po": print_opts(longest_mm or po.get("longest_mm", 80), po.get("repair", True), po.get("flat_pct", 0)),
+           "src_seed": seed, "image": None, "cut": os.path.join(d, "cutout.png"), "mesh": os.path.join(d, meta["files"]["glb"])}
+    _refine_begin(job)
+    job["p"]["faces"] = FACE_MAX
+    return _refine_finish(job, _tiles_work(job, prog), prog, t0, before=lambda m: m["ultra"].update(tiles=job["tiles"]))
+
+
+def tiles_current(gid, longest_mm, progress=gr.Progress()):
+    """單張分頁（背景工作 tiles）。輸出跟 ultra_current 一樣。"""
+    return _ultra_single(gid, "分格精修", "先生成一個（或點一個作品）", lambda: tiles_make(gid, longest_mm, progress))
+
+
+def gallery_tiles(gid, mm, progress=gr.Progress()):
+    """作品庫（背景工作 gtiles）。回傳新的一筆的 id。"""
+    return _ultra_gallery(gid, "分格精修", lambda: tiles_make(gid, mm, progress))
+
+
+def _tiles_check(gid):
+    meta = _detail(gid)[1] if gid else None
+    if not meta:
+        raise gr.Error("先生成一個（或點一個作品）")
+    if not REFINE_OK:
+        raise gr.Error("二次精修（超細）這台沒有裝：在電腦重跑 start.ps1")
+    ok, why = can_tiles(meta)
+    if not ok:
+        raise gr.Error(why)
+    return "分格精修・%s 種子 %s" % (meta.get("model_label", ""), (meta.get("params") or {}).get("seed", "?"))
+
+
+def submit_tiles(gid, longest_mm, b_state=None):
+    title = _tiles_check(gid)
+    return _accepted("tiles", title, {"gid": gid, "longest_mm": longest_mm},
+                     extra={"ctx": b_state if isinstance(b_state, dict) else None})
+
+
+def submit_gtiles(gid, mm):
+    return _accepted("gtiles", _tiles_check(gid) + "（%s）" % gid, {"gid": gid, "mm": mm})
+
+
+def tiles_extras(meta, d):
+    """entry_extras 最後兩個（第十二輪）：分格精修那一格、要多久。"""
+    on = bool(meta and can_tiles(meta, d)[0])
+    return gr.update(visible=on, open=False), gr.update(value=tiles_plan_md(meta) if on else "")
+
+
 def can_reroll(meta):
     """「換個種子再精修一次」：這筆是二次精修的結果、原本那筆還在、而且可以精修。回傳 (可以?, 原因)。"""
     if not meta or (meta.get("params") or {}).get("preset") != "ultra" or not meta.get("refined_from") \
@@ -4251,7 +4415,7 @@ def caption(meta):
     if meta.get("auto"):
         s = ("自動★ · " if meta["auto"].get("best") else "自動 · ") + s
     if (meta.get("params") or {}).get("preset") == "ultra":
-        s = "超細 · " + s
+        s = ("分格超細 · " if (meta.get("ultra") or {}).get("tiles") else "超細 · ") + s
     if meta.get("facefix"):
         s = "修平 · " + s
     if meta.get("engrave"):
@@ -4694,6 +4858,7 @@ JOB_KINDS = {
     "upick": ("upick_current", "single"), "gupick": ("gallery_upick", "gallery"),           # 第七輪：改用這個臉
     "head": ("head_current", "single"), "ghead": ("gallery_head", "gallery"),               # 第八輪：頭單獨重做
     "engrave": ("engrave_current", "single"), "gengrave": ("gallery_engrave", "gallery"),   # 第十輪：刻圖案
+    "tiles": ("tiles_current", "single"), "gtiles": ("gallery_tiles", "gallery"),           # 第十二輪：分格精修
     "hpick": ("hpick_current", "single"), "ghpick": ("gallery_hpick", "gallery"),           # 第八輪：改用這個頭
 }
 TAB_SLOTS = {"single": ("single",), "multi": ("multi",), "text": ("t2i", "t3d"), "gallery": ("gallery",)}
@@ -5499,14 +5664,14 @@ def render_gallery(_sig, model, fav_only, limit, selidx, seen):
     if not fresh or job["status"] != "done":
         return tuple(gallery_refresh(model, fav_only, limit, selidx)) + (new_seen,)
     p = job_payload(job)
-    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix", "guface", "gupick", "ghead", "ghpick", "gengrave"):
+    if job["kind"] in ("grefine", "gredecode", "gultra", "gfacefix", "guface", "gupick", "ghead", "ghpick", "gengrave", "gtiles"):
         # 工作回傳的那一件（跑掉自動重做的話，entries 的第一個是沒過的那件）；沒有就第一個
         nid = p if isinstance(p, str) else (job.get("entries") or [None])[0]
         ids = gallery_list(model, fav_only, limit)[1]
         pos = ids.index(nid) if nid in ids else 0      # 新的一筆通常是第一個（同一秒建的就不一定）
         done = {"gredecode": "再細一級做好了", "gultra": "二次精修（超細）做好了",
                 "gfacefix": "臉部修平做好了", "guface": "二次精修（臉多試幾次）做好了",
-                "gupick": "換了臉的那一件做好了", "ghead": "頭單獨重做好了", "gengrave": "刻好圖案的那一件做好了", "ghpick": "換了頭的那一件做好了"}.get(job["kind"], "用精細模式重做好了")
+                "gupick": "換了臉的那一件做好了", "ghead": "頭單獨重做好了", "gengrave": "刻好圖案的那一件做好了", "gtiles": "分格精修做好了", "ghpick": "換了頭的那一件做好了"}.get(job["kind"], "用精細模式重做好了")
         out = list(gallery_refresh(model, fav_only, limit, pos, note="\n\n（%s，這是新的一筆）" % done))
         out[0] = gr.update(value=out[0], selected_index=pos)
         return tuple(out) + (new_seen,)
@@ -6296,13 +6461,18 @@ def round8_block(pre):
         w["en_lv"] = gr.Radio([(engrave.LEVEL_ZH[k], k) for k in engrave.LEVELS if engrave.LEVELS[k]], value="normal",
                               label="刻多深（100 mm 的模型：淺 0.25、中 0.4、深 0.6 mm）", elem_id=pre + "en-lv")
         w["en_btn"] = gr.Button("刻上去，存成新的一件", variant="primary", size="sm", elem_id=pre + "en-btn")
+    # 第十二輪：分格精修
+    with gr.Accordion("分格精修（最細，比較久）", open=False, visible=False, elem_id=pre + "tl-acc") as w["tl_acc"]:
+        gr.Markdown(TILES_ABOUT, elem_classes="plan")
+        w["tl_md"] = gr.Markdown(elem_classes="plan", elem_id=pre + "tl-md")
+        w["tl_btn"] = gr.Button("一格一格精修，存成新的一件", variant="primary", size="sm", elem_id=pre + "tl-btn")
     return w
 
 
 def round8_outputs(w):
     """entry_extras 第 28 個以後的輸出（順序要跟 head_extras 一樣）。"""
     return [w[k] for k in ("hd_acc", "hd_img", "hd_box", "hd_prev", "hd_hint", "hd_cmp", "hd_strip_md", "hd_strip", "hd_pick",
-                           "hd_fine", "hd_pick_btn", "hd_pick_md", "hd_cmp_md", "en_acc", "en_cmp_md", "en_cmp")]
+                           "hd_fine", "hd_pick_btn", "hd_pick_md", "hd_cmp_md", "en_acc", "en_cmp_md", "en_cmp", "tl_acc", "tl_md")]
 
 
 def round8_wire(w, gid, mm, tick_out, sub, ctx=None):
@@ -6316,10 +6486,12 @@ def round8_wire(w, gid, mm, tick_out, sub, ctx=None):
         w["hd_btn"].click(submit_head, [gid, mm, w["hd_box"], w["hd_n"], ctx], tick_out, **sub)
         w["hd_pick_btn"].click(submit_hpick, [gid, w["hd_pick"], w["hd_fine"], mm, ctx], tick_out, **sub)
         w["en_btn"].click(submit_engrave, [gid, w["en_lv"], mm, ctx], tick_out, **sub)
+        w["tl_btn"].click(submit_tiles, [gid, mm, ctx], tick_out, **sub)
     else:
         w["hd_btn"].click(submit_ghead, [gid, mm, w["hd_box"], w["hd_n"]], tick_out, **sub)
         w["hd_pick_btn"].click(submit_ghpick, [gid, w["hd_pick"], w["hd_fine"], mm], tick_out, **sub)
         w["en_btn"].click(submit_gengrave, [gid, w["en_lv"], mm], tick_out, **sub)
+        w["tl_btn"].click(submit_gtiles, [gid, mm], tick_out, **sub)
 
 
 def round6_block(pre):
@@ -7096,7 +7268,7 @@ def entry_extras(gid):
     if not meta:
         return (off_img, _hide(), _hide(), off_md, off_img,
                 gr.update(visible=False, open=False), gr.update(value=None), "", None, off_md, off_img,
-                _hide(), off_md, gr.update(value=False, visible=False), _hide()) + face_extras(None, None) + head_extras(None, None) + engrave_extras(None, None)
+                _hide(), off_md, gr.update(value=False, visible=False), _hide()) + face_extras(None, None) + head_extras(None, None) + engrave_extras(None, None) + tiles_extras(None, None)
     det = meta["files"].get("detail")
     p = os.path.join(d, det) if det else None
     img = gr.update(value=p, visible=True) if p and os.path.exists(p) else gr.update(value=None, visible=False)
@@ -7117,7 +7289,7 @@ def entry_extras(gid):
             gr.update(value=ff_res, visible=bool(ff_res)),
             gr.update(value=ff_cmp, visible=True) if ff_cmp else off_img,
             gr.update(visible=bool(rr)), gr.update(value=rr, visible=bool(rr)),
-            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide()) + face_extras(meta, d) + head_extras(meta, d) + engrave_extras(meta, d)
+            gr.update(value=False, visible=bool(FLATTEN_PAINT_ON and can_u)), _hide()) + face_extras(meta, d) + head_extras(meta, d) + engrave_extras(meta, d) + tiles_extras(meta, d)
 
 
 def engrave_extras(meta, d):

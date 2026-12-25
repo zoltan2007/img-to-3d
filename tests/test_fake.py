@@ -4796,7 +4796,7 @@ def test_facefix_app_and_jobs():
     except gr.Error as e:
         assert app.FACEFIX_MISS in str(e.message if hasattr(e, "message") else e)
     ex = app.entry_extras(gid)
-    assert len(ex) == 43 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
+    assert len(ex) == 45 and ex[5]["visible"] and not ex[11]["visible"] and not ex[13]["visible"], ex[5]
     stl0 = open(os.path.join(d0, m0["files"]["stl"][0]), "rb").read()
     out = app.submit_facefix(gid, tap, 15, "normal", "fill", 80, None)
     assert len(out) == 16
@@ -5671,7 +5671,7 @@ def test_face_pick_job():
         rs = app.render_single()
         assert rs[10] == nid and "改用這個臉" in rs[2]
         ex = app.entry_extras(nid)
-        assert len(ex) == 43 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
+        assert len(ex) == 45 and not ex[15]["visible"] and ex[22]["value"].endswith("face-cands.jpg")
         assert ex[23]["choices"] == [("第 2 個（種子 45）", 1), ("第 3 個（種子 46）", 2)] and ex[23]["value"] == 1
         assert ex[24]["visible"] and "不用重算" in ex[25]["value"] and "候選留到 20" in ex[25]["value"], ex[25]
         calls.clear()
@@ -5806,7 +5806,7 @@ def test_face_ui_plan_and_submit():
         # 關著：不自動找
         assert app.face_of(m) is None and not seen
         ex = app.entry_extras(gid)
-        assert len(ex) == 43 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
+        assert len(ex) == 45 and ex[15]["visible"] and ex[15]["value"] is False and not ex[16]["visible"] and not seen
         assert not ex[22]["visible"] and not ex[23]["visible"] and not ex[24]["visible"] and not ex[25]["visible"]
         o = app.face_open(gid, True, 3)
         assert o[0]["visible"] and o[1]["value"] is not None and o[2] is None and o[4] == "請在照片上點一下臉的中間。" and "臉多試" in o[5]
@@ -5878,7 +5878,7 @@ def test_no_face_path_untouched():
     assert "face" not in m and "face" not in m["ultra"] and "face_cands" not in m["files"]
     assert "face" not in src and "face_run" not in src and not os.path.exists(os.path.join(app.OUT_DIR, "_face"))
     ex = app.entry_extras(nid)
-    assert len(ex) == 43 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
+    assert len(ex) == 45 and not any(x["visible"] for x in (ex[15], ex[16], ex[22], ex[23], ex[24], ex[25]))
     assert app.detail_centre(m, None) is None and app.entry_extras(None)[15]["visible"] is False
 
 
@@ -6190,7 +6190,7 @@ def test_head_remake_app():
     app, gid, box = _r8_app("r8app")
     src = _meta(app, gid)
     ex = app.entry_extras(gid)
-    assert len(ex) == 43 and ex[27]["visible"] and not any(x["visible"] for x in ex[32:40]), ex[27:]
+    assert len(ex) == 45 and ex[27]["visible"] and not any(x["visible"] for x in ex[32:40]), ex[27:]
     o = app.head_open(gid)
     assert o[0]["value"] is not None and "生成 4 個頭" in o[5] and "估的" in o[5] and "**先**按「二次精修" in o[5], o[5]
     k = app.FACE_PHOTO / 1200.0
@@ -6451,7 +6451,7 @@ def test_engrave_app_and_jobs():
     im.save(os.path.join(d, "cutout.png"))
     before = open(os.path.join(d, "meta.json"), "rb").read()
     ex = app.entry_extras(gid)
-    assert len(ex) == 43 and ex[40]["visible"] and not ex[41]["visible"] and not ex[42]["visible"]
+    assert len(ex) == 45 and ex[40]["visible"] and not ex[41]["visible"] and not ex[42]["visible"]
     assert len(app.submit_engrave(gid, "deep", 100, None)) == 16
     j = app.JOBS.wait(app.JOBS.list()[0]["id"], 120)
     assert j["kind"] == "engrave" and j["status"] == "done", j.get("error")
@@ -6474,6 +6474,102 @@ def test_engrave_app_and_jobs():
     m0 = _meta(app, gid)
     assert not app.can_engrave(dict(m0, params={"preset": "draft"}))[0] and not app.can_engrave(dict(m0, mode="multi"))[0]
     assert app.entry_extras(None)[40]["visible"] is False
+
+
+def test_tiles_cut_and_merge():
+    """第十二輪：分格：切成四格、照片用原圖切；精修過的格子（大小、位置有偏）對得回來；格子中間是新的細節、切線上等於原本的，
+    拼完封閉、只有一塊；有一格沒有精修 → 用原本的；太散、輪廓不合 → 不做。"""
+    import tiles
+    import trimesh
+    m, im = _engrave_case()
+    fr, cam = tiles.frame(m, im)
+    parts = tiles.cut(m, im, fr, cam)
+    assert len(parts) == 4 and all(p["mesh"].is_watertight and min(p["image"].size) >= 1024 for p in parts)
+    assert np.isinf([x for p in parts for x in p["cell"]]).sum() == 8, [p["cell"] for p in parts]        # 外側不設限
+    k = 9 * np.pi
+    for p in parts:
+        f = p["mesh"]
+        while len(f.faces) < 150000:
+            f = f.subdivide()
+        f = trimesh.Trimesh(f.vertices, f.faces, process=True)
+        v = np.asarray(f.vertices).copy()
+        top = v[:, 2] > 0.2499
+        v[top, 2] += 0.012 * np.sin(k * v[top, 0]) * np.sin(k * v[top, 1])
+        moved = trimesh.Trimesh(v * 0.7 + [0.03, -0.02, 0.01], f.faces, process=False)
+        moved.apply_transform(tiles.fit(moved, p["mesh"]))
+        off = np.abs(np.asarray(moved.vertices) - v).max()
+        assert off < 0.012, off
+        p["fine"] = moved
+    out, info = tiles.merge(m, cam, parts, lambda *_a: None)
+    assert out.is_watertight and info["used"] == 4 and abs(info["volume"] - 1) < 0.01 and info["lost_pct"] < 0.1, info
+    assert len(out.split(only_watertight=False)) == 1
+    v = np.asarray(out.vertices)
+    v = v[(v[:, 2] > 0.2) & (np.abs(v[:, 0]) < 0.9) & (np.abs(v[:, 1]) < 1.2)]
+    q = cam(v)
+    d = np.full(len(v), np.inf)                             # 離自己那一格的切線多遠
+    for p in parts:
+        a = np.c_[q[:, 0] - p["cell"][0], p["cell"][2] - q[:, 0], q[:, 1] - p["cell"][1], p["cell"][3] - q[:, 1]].min(1)
+        d = np.where(a >= 0, np.minimum(d, a / tiles.side(p["box"])), d)
+    want = 0.25 + 0.012 * np.sin(k * v[:, 0]) * np.sin(k * v[:, 1])
+    far, near = d > 1.2 * tiles.BAND, d < 0.4 * tiles.SNAP
+    assert far.sum() > 1000 and np.abs(v[far, 2] - want[far]).max() < 0.004, np.abs(v[far, 2] - want[far]).max()
+    assert near.sum() > 50 and np.abs(v[near, 2] - 0.25).max() < 0.002, np.abs(v[near, 2] - 0.25).max()
+    del parts[0]["fine"]
+    out, info = tiles.merge(m, cam, parts, lambda *_a: None)
+    assert out.is_watertight and info["used"] == 3
+    try:
+        tiles.frame(trimesh.creation.cylinder(0.1, 3), im)
+        raise AssertionError("要擋")
+    except tiles.TileError as e:
+        assert "疊合" in str(e)
+
+
+def test_tiles_app_and_jobs():
+    """第十二輪（app）：「分格精修」：還沒精修過的先整件精修（也留著）→ 新的一筆：封閉、記下每一格、前後比較；
+    精修過的直接切；分過的不能再分；每一格都跑掉 → 不存；沒裝 → 說怎麼裝。"""
+    import gradio as gr
+    app = _ultra_app("r12-tiles")
+    m, im = _engrave_case()
+    m.apply_scale(1.98 / m.extents.max())                  # 跟生成的模型一樣大
+    gid = _ff_entry(app, m, "plate")
+    d = store.entry_dir(app.OUT_DIR, gid)
+    im.save(os.path.join(d, "cutout.png"))
+    ex = app.entry_extras(gid)
+    assert len(ex) == 45 and ex[43]["visible"] and "5 次精修" in ex[44]["value"], ex[43:]
+    try:
+        assert len(app.submit_tiles(gid, 100, None)) == 16
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
+        assert j["kind"] == "tiles" and j["status"] == "done", j.get("error")
+        nid = app.render_single()[10]
+        n = _meta(app, nid)
+        t = n["ultra"]["tiles"]
+        assert t["tiles"] == 4 and t["used"] == 4 and len(t["rows"]) == 4 and n["ultra"]["verdict"] == "better", n["ultra"]
+        mid = n["refined_from"]
+        assert mid != gid and _meta(app, mid)["refined_from"] == gid and not _meta(app, mid)["ultra"].get("tiles")
+        dn = store.entry_dir(app.OUT_DIR, nid)
+        assert app.load_glb(os.path.join(dn, n["files"]["glb"])).is_watertight and n["files"]["stl"]
+        assert not [x for x in os.listdir(dn) if x.startswith("tile.")], os.listdir(dn)
+        assert "切 4 格，用了 4 格" in app.ultra_md_line(n) and app.caption(n).startswith("分格超細")
+        assert not app.entry_extras(nid)[43]["visible"] and "4 次精修" in app.entry_extras(mid)[44]["value"]
+        try:
+            app.submit_tiles(nid, 100, None)
+            raise AssertionError("分過的要擋")
+        except gr.Error as e:
+            assert "已經分格" in _msg(e)
+        count = len(store.list_entries(app.OUT_DIR))
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(n["ultra"]["seed"]))
+        app.submit_gtiles(mid, 100)
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
+        assert j["kind"] == "gtiles" and j["status"] == "failed" and "每一格" in j["error"], (j["status"], j.get("error"))
+        assert len(store.list_entries(app.OUT_DIR)) == count
+        app.set_refiner(False)
+        try:
+            app.submit_gtiles(mid, 100)
+            raise AssertionError("沒裝要擋")
+        except gr.Error as e:
+            assert "沒有裝" in _msg(e)
+    finally:
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
 
 
 def _stop_jobs():

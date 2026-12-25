@@ -83,6 +83,8 @@ def main():
             fr, cam = tiles.frame(whole, im)
             parts = tiles.cut(whole, im, fr, cam, a.cells)
             print("STEP", name, "az %.0f el %.0f lens %.1f tiles %d" % (cam.az, cam.el, cam.lens, len(parts)), flush=True)
+            json.dump({"cam": [cam.az, cam.el, cam.lens, list(cam.tf), cam.n], "tiles": [[p["cell"], p["box"]] for p in parts]},
+                      open(ROOT + "/out/%s-c%d.json" % (name, a.cells), "w"))
             for i, p in enumerate(parts):
                 p["fine"] = refine(w, p["mesh"], p["image"], "%s-t%d" % (name, i), 500000)
                 p["fine"].export(ROOT + "/out/%s-c%d-t%d.glb" % (name, a.cells, i))
