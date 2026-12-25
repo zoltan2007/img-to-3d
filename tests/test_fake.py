@@ -6547,7 +6547,7 @@ def test_tiles_app_and_jobs():
     d = store.entry_dir(app.OUT_DIR, gid)
     im.save(os.path.join(d, "cutout.png"))
     ex = app.entry_extras(gid)
-    assert len(ex) == 45 and ex[43]["visible"] and "5 次精修" in ex[44]["value"], ex[43:]
+    assert len(ex) == 45 and ex[43]["visible"] and "先整件精修一次" in ex[44]["value"], ex[43:]
     try:
         assert len(app.submit_tiles(gid, 100, None)) == 16
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
@@ -6558,16 +6558,25 @@ def test_tiles_app_and_jobs():
         assert t["tiles"] == 4 and t["used"] == 4 and len(t["rows"]) == 4 and n["ultra"]["verdict"] == "better", n["ultra"]
         mid = n["refined_from"]
         assert mid != gid and _meta(app, mid)["refined_from"] == gid and not _meta(app, mid)["ultra"].get("tiles")
+        assert {k: n["params"][k] for k in app.TILE_OVER} == app.TILE_OVER                       # 每一格用比較快的設定
+        assert _meta(app, mid)["params"]["steps"] == app.REFINE_DEFAULT["steps"]
+        assert app.ultra_typical()[1] == 1                      # 分格花的時間不算進「整件精修要多久」
         dn = store.entry_dir(app.OUT_DIR, nid)
         assert app.load_glb(os.path.join(dn, n["files"]["glb"])).is_watertight and n["files"]["stl"]
         assert not [x for x in os.listdir(dn) if x.startswith("tile.")], os.listdir(dn)
         assert "切 4 格，用了 4 格" in app.ultra_md_line(n) and app.caption(n).startswith("分格超細")
-        assert not app.entry_extras(nid)[43]["visible"] and "4 次精修" in app.entry_extras(mid)[44]["value"]
+        assert not app.entry_extras(nid)[43]["visible"] and app.entry_extras(mid)[44]["value"].startswith("精修 4 格")
         try:
             app.submit_tiles(nid, 100, None)
             raise AssertionError("分過的要擋")
         except gr.Error as e:
             assert "已經分格" in _msg(e)
+        import subprocess                                       # 指令列 --tiles：同一個函式，不開網頁也不要密碼
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("IMG3D_", "RUNPOD_"))}
+        e.update(OUT_DIR=app.OUT_DIR, IMG3D_LOG_DIR=app.LOG_DIR, IMG3D_PREFS=app.PREFS_PATH, IMG3D_REQUIRE_PASSWORD="1")
+        r = subprocess.run([sys.executable, os.path.join(POD, "app.py"), "--fake", "--host", "0.0.0.0", "--tiles", nid],
+                           capture_output=True, text=True, env=e, timeout=300)
+        assert r.returncode == 1 and "已經分格" in r.stdout, (r.stdout[-500:], r.stderr[-500:])
         count = len(store.list_entries(app.OUT_DIR))
         sd = n["ultra"]["seed"]
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(sd))      # 第一個種子跑掉 → 每一格都換種子

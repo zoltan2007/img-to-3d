@@ -1924,7 +1924,7 @@ def ultra_typical(n=5):
     xs = []
     for m in store.list_entries(OUT_DIR):
         u = m.get("ultra") or {}
-        if u.get("secs_total") and not u.get("face"):          # 臉多試幾次的另外算（face_typical）
+        if u.get("secs_total") and not u.get("face") and not u.get("tiles"):     # 臉多試幾次、分格精修的另外算
             xs.append(float(u["secs_total"]))
         if len(xs) >= n:
             break
@@ -2282,11 +2282,11 @@ def ultra_md_line(meta):
     return s + "（" + "；".join(bits) + "）"
 
 
-def refine_cli(gid):
-    """app.py --refine <作品編號>：跟網頁的按鈕同一個函式。回傳結束代碼。"""
+def refine_cli(gid, work=None):
+    """app.py --refine／--tiles <作品編號>：跟網頁的按鈕同一個函式。回傳結束代碼。"""
     t0 = time.time()
     try:
-        _v, _f, info, nid, verdict = refine_retry(gid, None, lambda f, desc="": log("%3.0f%% %s" % (100 * f, desc)))
+        _v, _f, info, nid, verdict = (work or refine_retry)(gid, None, lambda f, desc="": log("%3.0f%% %s" % (100 * f, desc)))
     except Exception as e:   # noqa: BLE001
         print("二次精修失敗：%s" % job_error_text(e), flush=True)
         return 1
@@ -3676,7 +3676,8 @@ def submit_gengrave(gid, level, mm):
 # ───────────────────────── 第十二輪：分格精修（照片放大切成幾格，一格一格精修，再拼回一整件） ─────────────────────────
 
 TILES_ABOUT = ("照片放大、切成 %d 格，每一格跟模型上那一塊一起再精修一次，最後拼回一整件。字、商標、手、衣服這種小地方會更清楚。"
-               "\n\n- 要整張顯卡，時間是一般二次精修的好幾倍\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
+               "\n\n- 差最多的是全身人像（臉、眼鏡、項鍊、手）；東西本來就佔滿照片的，差不多，不用特地跑"
+               "\n- 要整張顯卡，時間大約是一般二次精修的兩倍\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
                "\n- 某一格跑掉（憑空長出東西）會換種子重做一次，還是不行就用原本的，不會壞掉整件" % tiles.CELLS)
 
 
@@ -3700,9 +3701,10 @@ def can_tiles(meta, d=None):
 def tiles_plan_md(meta):
     if not REFINE_OK:
         return ULTRA_MISSING
-    n = tiles.CELLS + (0 if (meta.get("params") or {}).get("preset") == "ultra" else 1)
-    secs = n * ultra_typical()[0]
-    return "要跑 %d 次精修，約 %d 分鐘%s。可以離開網頁，做好會通知。" % (n, max(1, round(secs / 60.0)), _cost_md(secs))
+    first = (meta.get("params") or {}).get("preset") != "ultra"
+    secs = (tiles.CELLS * TILE_COST + first) * ultra_typical()[0]
+    return "%s精修 %d 格，約 %d 分鐘%s。可以離開網頁，做好會通知。" % (
+        "先整件精修一次，再" if first else "", tiles.CELLS, max(1, round(secs / 60.0)), _cost_md(secs))
 
 
 def _tiles_work(job, prog):
@@ -3728,7 +3730,7 @@ def _tiles_work(job, prog):
             p["image"].save(base + ".png")
             for t in range(1 + TILE_RETRY):                 # 跑掉（憑空長出東西）→ 換個種子再做一次；還是不行 → 用原本的
                 r, st, low, sg = _call_refiner(
-                    "run", prog, used, job["note"], image=base + ".png", mesh=base + ".glb", out=base + ".ply", seed=job["seed"] + t,
+                    "run", prog, used, job["note"], over=TILE_OVER, image=base + ".png", mesh=base + ".glb", out=base + ".ply", seed=job["seed"] + t,
                     show=lambda f, desc="", lo=lo, name=name, t=t: stage(prog, lo + 0.65 / len(parts) * float(f), 3, "%s%s：%s" % (
                         name, "（重做）" if t else "", desc or "精修中")))
                 used, lowered, peak = st, lowered or low, max(peak, float(r.get("vram_peak_gb") or 0))
@@ -3773,6 +3775,10 @@ def _tiles_work(job, prog):
 TILE_FACES = 800_000              # 每一格
 TILES_MAX = 1_500_000             # 拼好的一整件
 TILE_RETRY = 1
+# 一格：步數減半看不出差別、時間剩六成；點數（num_latents）減半的話，很密的細節（舞者腳上的網飾）會變亂，所以不減
+# （2026-12-25 在 RTX 3090 上比過真人的臉和舞者的腿）
+TILE_OVER = {"steps": 15}
+TILE_COST = 0.6                   # 一格要花整件精修的幾倍時間（含切、對位、整理）
 
 
 def tiles_make(gid, longest_mm=None, progress=None):
@@ -7415,6 +7421,7 @@ def main():
                     help="只測這些：triposg,hunyuan21,hy2mv,trellis2,t2i,refine（gen 用）")
     ap.add_argument("--refine", default=None, metavar="作品編號",
                     help="不開網頁：把作品庫的這一筆做二次精修（超細），印出新的一筆和把關的結論（網頁要先停掉，顯卡才空）")
+    ap.add_argument("--tiles", default=None, metavar="作品編號", help="跟 --refine 一樣，但是做分格精修")
     args = ap.parse_args()
     FAKE = args.fake
     PORT = args.port
@@ -7429,7 +7436,7 @@ def main():
     # 網址是公開的：正式模式一定要有密碼（假模式為了測試照舊；IMG3D_REQUIRE_PASSWORD=1 可以在假模式測這個檢查）
     need_pw = (not FAKE) or os.environ.get("IMG3D_REQUIRE_PASSWORD") == "1"
     # --selftest 和 --refine 不開網頁，不需要密碼（2026-11-30 實機：--refine 被這個檢查擋在門口）
-    if need_pw and not pw and args.host not in ("127.0.0.1", "localhost") and not args.selftest and not args.refine:
+    if need_pw and not pw and args.host not in ("127.0.0.1", "localhost") and not args.selftest and not (args.refine or args.tiles):
         log("沒有設密碼（IMG3D_PASSWORD），不啟動：網址是公開的。用 start.sh 啟動會自動產生密碼")
         sys.exit(2)
 
@@ -7471,6 +7478,8 @@ def main():
         sys.exit(rc)
     if args.refine:
         sys.exit(refine_cli(args.refine))
+    if args.tiles:
+        sys.exit(refine_cli(args.tiles, tiles_make))
     setup_notifier()
     setup_jobs()
     setup_guard()
