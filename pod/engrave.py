@@ -28,7 +28,7 @@ DARK = 0.25             # 很暗的地方，亮度差一點點不算圖案（不
 QUIET, FULL = 0.06, 0.28    # 亮度差（log）小於 QUIET 不刻、到 FULL 刻到最深
 FACING = (0.25, 0.60)   # 面朝照片的程度（cos）：小於前面的不刻，大於後面的全刻
 THICK = 0.25
-ALIGN = True
+ALIGN = SHADE = True
 
 
 INSIDE = 1.0            # 選角度和透視時，裡面線條的份量（跟輪廓疊合比）
@@ -127,24 +127,50 @@ def _normal_map(cam, v, f):
     return fid >= 0, np.where((fid >= 0)[..., None], n[np.maximum(fid, 0)], 0).astype(np.float32)
 
 
-def height_map(rgba):
-    """去背圖 → 0（不刻）…1（刻到最深），跟照片一樣大。"""
+def log_lum(rgba):
+    """去背圖 → (亮度的 log（去掉雜訊）, 遮罩)。"""
     a = np.asarray(rgba.convert("RGBA")).astype(np.float32) / 255
-    al = a[..., 3]
-    mask = al > 0.5
+    mask = a[..., 3] > 0.5
     if not mask.any():
         raise EngraveError("去背圖是空的。")
     lum = a[..., :3] @ np.array([0.299, 0.587, 0.114], np.float32)
-    lum = cv2.bilateralFilter(lum, 5, 0.06, 2.0)                 # 照片的雜訊不要刻進去
-    g = np.log(DARK + lum)
+    return np.log(DARK + cv2.bilateralFilter(lum, 5, 0.06, 2.0)), mask      # 照片的雜訊不要刻進去
+
+
+def shading(g, mask, nm):
+    """照形狀推出來的光影：同一種朝向的面應該差不多亮。用 9 個球諧函數（任何方向的柔和燈光）去湊照片的亮度，
+    差很多的點（＝畫上去的圖案）份量越來越小。回傳跟 g 一樣大的 log 亮度。"""
+    n = cv2.GaussianBlur(nm, (0, 0), 1.5)
+    n /= np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-6)
+    x, y, z = n[..., 0], n[..., 1], n[..., 2]
+    b = np.stack([np.ones_like(x), x, y, z, x * y, y * z, x * z, x * x - y * y, 3 * z * z - 1], axis=-1)
+    ok = mask & (np.abs(nm).sum(2) > 0)
+    A, t = b[ok][::7].astype(np.float64), g[ok][::7].astype(np.float64)
+    if len(t) < 200:
+        return np.zeros_like(g)
+    w = np.ones(len(t))
+    for _ in range(12):
+        c = np.linalg.lstsq((A.T * w) @ A + 1e-3 * len(t) * np.eye(9), (A.T * w) @ t, rcond=None)[0]
+        r = t - A @ c
+        w = 1.0 / (1.0 + (r / max(1.5 * float(np.median(np.abs(r))), 0.02)) ** 2)
+    return (b @ c).astype(np.float32) * ok
+
+
+def height_map(g, mask, shade=None):
+    """log 亮度 → 0（不刻）…1（刻到最深）。shade：形狀造成的光影（shading），先扣掉。"""
     ys, xs = np.nonzero(mask)
     big = float(max(np.ptp(ys), np.ptp(xs)) + 1)
     m = mask.astype(np.float32)
 
     def blur(x, s):
         return cv2.GaussianBlur(x * m, (0, 0), s) / np.maximum(cv2.GaussianBlur(m, (0, 0), s), 1e-3)
-    d = blur(g, max(0.6, big / 900)) - blur(g, WIDE * big)
-    h = np.clip((-d - QUIET) / (FULL - QUIET), 0, 1)
+
+    def dark(x):
+        return blur(x, WIDE * big) - blur(x, max(0.6, big / 900))
+    d = dark(g)
+    if shade is not None:
+        d = d - np.maximum(dark(shade), 0)
+    h = np.clip((d - QUIET) / (FULL - QUIET), 0, 1)
     inner = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)       # 去背的邊緣常有一圈深色：不刻
     return h * np.clip(inner / (0.012 * big) - 0.4, 0, 1) * mask
 
@@ -248,17 +274,22 @@ def engrave(mesh, rgba, level="normal", prior=0.0, log=print):
     small = min(1.0, 1024.0 / max(rgba.size))
     s, tx, ty = fr["tf"]
     A = np.float32([[s * small * k, 0, tx * k], [0, s * small * k, ty * k]])
-    H = cv2.warpAffine(height_map(rgba), A, (SIZE, SIZE), flags=cv2.INTER_AREA)
+    g, mask = log_lum(rgba)
+    g = cv2.warpAffine(np.where(mask, g, float(np.median(g[mask]))).astype(np.float32), A, (SIZE, SIZE), flags=cv2.INTER_AREA,
+                       borderMode=cv2.BORDER_REPLICATE)
+    mask = cv2.warpAffine(mask.astype(np.float32), A, (SIZE, SIZE), flags=cv2.INTER_AREA) > 0.5
     camera = find_camera(fr["P"], fr["gray"], lv, lf, vs["az"], vs["el"])
     cam, rad = camera.scaled(SIZE), camera.rad
-    if H.max() < 0.05:
-        raise EngraveError("照片上沒有明顯的圖案可以刻。")
     longest = float((v0.max(0) - v0.min(0)).max())
     hit, nm = _normal_map(cam, lv, lf)
     lum = cv2.resize(fr["gray"].astype(np.float32), (SIZE, SIZE))
     dx, dy, blocks = align(nm, hit, np.log(0.08 + lum), cv2.resize(fr["P"].astype(np.uint8), (SIZE, SIZE)) > 0) if ALIGN else (0, 0, 0)
     gx, gy = np.meshgrid(np.arange(SIZE, dtype=np.float32), np.arange(SIZE, dtype=np.float32))
-    H = cv2.remap(H, gx + np.float32(dx), gy + np.float32(dy), cv2.INTER_LINEAR)
+    g = cv2.remap(g, gx + np.float32(dx), gy + np.float32(dy), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    mask = cv2.remap(mask.astype(np.float32), gx + np.float32(dx), gy + np.float32(dy), cv2.INTER_LINEAR) > 0.5
+    H = height_map(g, mask, shading(g, mask & hit, nm) if SHADE else None)
+    if H.max() < 0.05:
+        raise EngraveError("照片上沒有明顯的圖案可以刻。")
 
     def seen(v, f):
         """每個點：照片看不看得到、那裡有多厚（沿著照片方向）、朝向。"""

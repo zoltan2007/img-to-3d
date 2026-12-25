@@ -6411,6 +6411,36 @@ def test_engrave_perspective_photo():
     assert np.linalg.norm(o[side].mean(0) - spot) < 0.08, (o[side].mean(0), spot, info)
 
 
+def test_engrave_ignores_shading():
+    """第十二輪：打光造成的深淺（照形狀推得出來的）不刻，畫上去的點照刻。球＋斜斜的硬光＋兩個黑點。"""
+    import engrave
+    import render
+    import trimesh
+    m = trimesh.creation.icosphere(6, 1.0)
+    m.apply_scale([1.0, 1.0, 0.45])
+    v, f = np.asarray(m.vertices), np.asarray(m.faces)
+    fid = render._raster(engrave.Camera(v, 0.0, 0.0, 0.0, (1.0, 0.0, 0.0), 700)(v), f, 700)
+    mid = v[f].mean(1)
+    lit = np.clip(m.face_normals @ (np.array([0.75, 0.45, 0.5]) / np.linalg.norm([0.75, 0.45, 0.5])), 0, 1)
+    dots = np.minimum(np.hypot(mid[:, 0] + 0.3, mid[:, 1]), np.hypot(mid[:, 0] - 0.35, mid[:, 1] - 0.1)) < 0.1
+    area = {}
+    for on in (True, False):
+        engrave.SHADE = on
+        try:
+            for spots in (True, False):
+                lum = np.zeros(fid.shape, np.uint8)
+                lum[fid >= 0] = (235 * (0.3 + 0.7 * lit) * (np.where(dots, 0.25, 1.0) if spots else 1.0))[fid[fid >= 0]]
+                im = Image.merge("RGBA", [Image.fromarray(lum)] * 3 + [Image.fromarray(((fid >= 0) * 255).astype(np.uint8))])
+                try:
+                    area[on, spots] = engrave.engrave(m, im, "normal", 0.0, lambda *_a: None)[1]["moved"]
+                except engrave.EngraveError:
+                    area[on, spots] = 0
+        finally:
+            engrave.SHADE = True
+    assert area[True, True] > 200 and area[True, False] < 0.3 * area[True, True], area
+    assert area[True, False] < 0.5 * area[False, False], area
+
+
 def test_engrave_app_and_jobs():
     """第十輪（app）：單張／作品庫的「刻上去」→ 新的一筆（原本那筆不動）、封閉、前後比較圖、說明；刻過的不能再刻；草稿、多張不行。"""
     import gradio as gr
