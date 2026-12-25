@@ -10,6 +10,7 @@
 """
 import cv2
 import numpy as np
+import scipy.sparse as sp
 import trimesh
 from PIL import Image
 
@@ -22,6 +23,7 @@ OVER = 0.18             # 每一格往外多拿多少（格子邊長的幾分之
 BAND = 0.16             # 離切線這麼近（格子邊長的幾分之幾）開始推回原本的表面
 SNAP = 0.03             # 這麼近就完全貼上去
 MIN_COVER = 0.002       # 格子裡的主體不到整件的這麼多就不切
+IRON = 60               # 切線旁邊撫平幾次
 REACH = 0.02            # 表面最多推多少（整件最長邊的幾分之幾）
 LOSS = 0.01             # 拼完掉下來的碎塊最多這麼多
 
@@ -157,7 +159,10 @@ def _tame(m, whole, w_wide, w_near, reach):
     v, f = np.asarray(m.vertices, np.float64).copy(), np.asarray(m.faces)
     tree, pts, nrm = whole
     e = np.asarray(m.edges_unique)
-    cnt = np.maximum(np.bincount(e.ravel(), minlength=len(v)), 1)
+    A = sp.coo_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), (len(v), len(v))).tocsr()
+    cnt = np.maximum(np.asarray(A.sum(1)), 1)
+    for _ in range(IRON):                                   # 兩邊的皺褶常常不一樣：先撫平，不然接線上會留一道疤
+        v = v + 0.5 * w_wide[:, None] * (A @ v / cnt - v)
     for w, rounds in ((w_wide, 14), (w_near, 3), (w_near, 0)):
         idx = np.nonzero(w > 0)[0]
         if not len(idx):
@@ -170,9 +175,7 @@ def _tame(m, whole, w_wide, w_near, reach):
         d = np.zeros((len(v), 4))
         d[idx[ok]] = np.c_[((pts[j] - v[idx]) * nrm[j]).sum(1, keepdims=True) * nrm[j], np.ones(len(idx))][ok]
         for _ in range(rounds):                             # 整片一起慢慢移，不會把面扯破
-            near = np.stack([np.bincount(e[:, 0], d[e[:, 1], k], len(v)) + np.bincount(e[:, 1], d[e[:, 0], k], len(v))
-                             for k in range(4)], axis=1) / cnt[:, None]
-            d = 0.5 * d + 0.5 * near
+            d = 0.5 * d + 0.5 * (A @ d) / cnt
         v = v + d[:, :3] / np.maximum(d[:, 3:], 0.15) * np.clip(d[:, 3:] * 1.5, 0, 1) * w[:, None]
     return v
 
@@ -180,7 +183,6 @@ def _tame(m, whole, w_wide, w_near, reach):
 def _sweep(solid, small=1e-3):
     """清掉切線附近的碎屑（體積不到最大那塊的 small）。原本就分開的大塊、裡面的空洞留著。回傳 (網格, 丟掉的體積比例, 幾塊)。
     （manifold 的 decompose 在碎屑很多的時候要跑好幾分鐘，所以自己算。）"""
-    import scipy.sparse as sp
     from scipy.sparse.csgraph import connected_components
     g = solid.to_mesh()
     v, f = np.asarray(g.vert_properties, np.float64)[:, :3], np.asarray(g.tri_verts, np.int64)

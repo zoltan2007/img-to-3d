@@ -3677,7 +3677,7 @@ def submit_gengrave(gid, level, mm):
 
 TILES_ABOUT = ("照片放大、切成 %d 格，每一格跟模型上那一塊一起再精修一次，最後拼回一整件。字、商標、手、衣服這種小地方會更清楚。"
                "\n\n- 要整張顯卡，時間是一般二次精修的好幾倍\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
-               "\n- 某一格跑掉（憑空長出東西）就用原本的，不會壞掉整件" % tiles.CELLS)
+               "\n- 某一格跑掉（憑空長出東西）會換種子重做一次，還是不行就用原本的，不會壞掉整件" % tiles.CELLS)
 
 
 def can_tiles(meta, d=None):
@@ -3719,33 +3719,37 @@ def _tiles_work(job, prog):
             raise gr.Error(str(e)) from None
         stages, used, lowered, peak = {"cut": round(time.time() - t0, 2)}, dict(job["settings"]), None, 0.0
         lim = float((score_cfg() or scoring.DEFAULTS).get("guard_drift", scoring.DEFAULTS["guard_drift"]))
-        rows = []
+        rows, secs = [], 0.0
         for i, p in enumerate(parts):
             lo = 0.05 + 0.65 * i / len(parts)
             name = "第 %d／%d 格" % (i + 1, len(parts))
             base = os.path.join(nd, "tile")
             p["mesh"].export(base + ".glb")
             p["image"].save(base + ".png")
-            r, st, low, sg = _call_refiner(
-                "run", prog, used, job["note"], image=base + ".png", mesh=base + ".glb", out=base + ".ply", seed=job["seed"],
-                show=lambda f, desc="", lo=lo, name=name: stage(prog, lo + 0.65 / len(parts) * float(f), 3, "%s：%s" % (name, desc or "精修中")))
-            used, lowered, peak = st, lowered or low, max(peak, float(r.get("vram_peak_gb") or 0))
-            for k, x in sg.items():
-                stages[k] = round(stages.get(k, 0) + x, 2)
-            fine = trimesh.load(base + ".ply", force="mesh", process=False)
-            if len(fine.faces) > TILE_FACES:
-                fine = simplify(fine, TILE_FACES)
-            fine.apply_transform(tiles.fit(fine, p["mesh"]))
-            try:
-                headswap.solid(fine.vertices, fine.faces)
-            except headswap.SwapError:                      # 精修的輸出有時候有破洞
-                fine, _r = pp.repair(fine, faces_cap=TILE_FACES, log=log)
-            dr = scoring.drift(p["mesh"], fine)
-            bad = max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > lim
-            rows.append({"box": [round(x, 1) for x in p["box"]], "secs": r.get("secs"), "drift": dr, "kept": not bad})
-            if bad:
-                log("分格精修：%s跑掉了（%s），這一格用原本的" % (name, dr))
-            else:
+            for t in range(1 + TILE_RETRY):                 # 跑掉（憑空長出東西）→ 換個種子再做一次；還是不行 → 用原本的
+                r, st, low, sg = _call_refiner(
+                    "run", prog, used, job["note"], image=base + ".png", mesh=base + ".glb", out=base + ".ply", seed=job["seed"] + t,
+                    show=lambda f, desc="", lo=lo, name=name, t=t: stage(prog, lo + 0.65 / len(parts) * float(f), 3, "%s%s：%s" % (
+                        name, "（重做）" if t else "", desc or "精修中")))
+                used, lowered, peak = st, lowered or low, max(peak, float(r.get("vram_peak_gb") or 0))
+                secs += float(r.get("secs") or 0)
+                for k, x in sg.items():
+                    stages[k] = round(stages.get(k, 0) + x, 2)
+                fine = trimesh.load(base + ".ply", force="mesh", process=False)
+                if len(fine.faces) > TILE_FACES:
+                    fine = simplify(fine, TILE_FACES)
+                fine.apply_transform(tiles.fit(fine, p["mesh"]))
+                dr = scoring.drift(p["mesh"], fine)
+                bad = max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > lim
+                if not bad:
+                    break
+                log("分格精修：%s跑掉了（種子 %d，%s）" % (name, job["seed"] + t, dr))
+            rows.append({"box": [round(x, 1) for x in p["box"]], "seed": job["seed"] + t, "drift": dr, "kept": not bad})
+            if not bad:
+                try:
+                    headswap.solid(fine.vertices, fine.faces)
+                except headswap.SwapError:                  # 精修的輸出有時候有破洞
+                    fine, _r = pp.repair(fine, faces_cap=TILE_FACES, log=log)
                 p["fine"] = fine
             for ext in (".glb", ".png", ".ply"):
                 if os.path.exists(base + ext):
@@ -3761,12 +3765,13 @@ def _tiles_work(job, prog):
         stages["merge"] = round(time.time() - t1, 2)
         new.export(out)
         job["tiles"] = dict(info, rows=rows, lens=cam.lens)
-        return ({"n_faces_raw": len(new.faces), "watertight_raw": bool(new.is_watertight), "secs": round(sum(x["secs"] or 0 for x in rows), 1),
+        return ({"n_faces_raw": len(new.faces), "watertight_raw": bool(new.is_watertight), "secs": round(secs, 1),
                  "vram_peak_gb": peak or None}, used, lowered, stages)
     return make
 
 
 TILE_FACES = 500_000
+TILE_RETRY = 1
 
 
 def tiles_make(gid, longest_mm=None, progress=None):

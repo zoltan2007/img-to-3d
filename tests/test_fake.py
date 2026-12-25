@@ -6557,7 +6557,14 @@ def test_tiles_app_and_jobs():
         except gr.Error as e:
             assert "已經分格" in _msg(e)
         count = len(store.list_entries(app.OUT_DIR))
-        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(n["ultra"]["seed"]))
+        sd = n["ultra"]["seed"]
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(sd))      # 第一個種子跑掉 → 每一格都換種子
+        app.submit_gtiles(mid, 100)
+        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
+        t = _meta(app, j["entries"][0])["ultra"]["tiles"]
+        assert j["status"] == "done" and t["used"] == 4 and all(x["seed"] == sd + 1 for x in t["rows"]), (j.get("error"), t)
+        count += 1
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="%d,%d" % (sd, sd + 1))
         app.submit_gtiles(mid, 100)
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
         assert j["kind"] == "gtiles" and j["status"] == "failed" and "每一格" in j["error"], (j["status"], j.get("error"))
