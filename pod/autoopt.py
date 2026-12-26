@@ -45,11 +45,11 @@ MODES = {
     # 有它的時候「更細」（768）從自動的流程拿掉（它在實機上看不出差別），手動的「再細一級」按鈕還在
     "standard": {"label": "標準（約 7 分鐘）", "per_round": 4, "max_rounds": 2, "rungs": ["fine"],
                  "budget_min": 15, "ask": False,
-                 "rungs_refiner": ["fine", "ultra"], "label_refiner": "標準（約 15 分鐘，含超細）",
+                 "rungs_refiner": ["fine", "ultra"], "label_refiner": "標準（約 11 分鐘，含超細）",
                  "budget_min_refiner": 25},
     "thorough": {"label": "徹底（約 15 分鐘）", "per_round": 4, "max_rounds": 4, "rungs": ["fine", "finer", "ultra"],
                  "budget_min": 30, "ask": False,
-                 "rungs_refiner": ["fine", "ultra"], "label_refiner": "徹底（約 21 分鐘，多試種子＋超細）",
+                 "rungs_refiner": ["fine", "ultra"], "label_refiner": "徹底（約 17 分鐘，多試種子＋超細）",
                  "budget_min_refiner": 40},
 }
 MODE_ZH = {"quick": "快", "standard": "標準", "thorough": "徹底"}
@@ -68,7 +68,7 @@ REFINER_ON = False
 # 做過兩次以上就改用你自己最近五次的中位數。
 # ultra：2026-11-30 用 app 的流程實測 8 分 56 秒（精修 349 秒＋簡化 377 萬 → 80 萬面 68 秒＋修補／報告 63 秒＋存檔）
 # us_*：臉多試幾次（第七輪）每一段：取樣一次、完整解碼（2026-12-22 在 RTX 3090 上量的）、先看頭＋粗的整體、整理（這兩個還是估的）
-GUESS = {"load": 47, "cand": 43, "fine": 45, "finer": 100, "ultra": 540,
+GUESS = {"load": 47, "cand": 43, "fine": 45, "finer": 100, "ultra": 300,
          "us_sample": 345, "us_decode": 60, "us_prev": 20, "us_post": 150,
          "head_cand": 105, "head_join": 70, "head_fine": 660}      # 頭單獨重做（一個頭、接回去＋存檔：RTX 3090 實測；頭髮精修 675 秒）
 MAX_ROUNDS_TOTAL = 6      # 「再多試 4 個」最多到第幾輪

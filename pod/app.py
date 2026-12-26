@@ -141,7 +141,8 @@ PREVIEW_MAX_FACES = PREVIEW_OVER   # 舊名字（第四輪以前）
 # 一級一級往下：
 # 預設：實驗 R1（2026-11-30，RTX 3090 24 GB，網頁沒開）量到 6 分 31 秒（含約 1 分鐘載入）、顯示記憶體高峰 23.9 GB，
 #       輸出 386 萬面、不封閉 → 一定要經過簡化＋修補
-REFINE_DEFAULT = {"steps": 30, "num_latents": 32768, "octree": 1024, "chunk": 8000}
+# 步數 30 → 15（2026-12-26，RTX 3090）：真人、舞者整件並排看不出差別，精修本身從約 350 秒變成約 190 秒
+REFINE_DEFAULT = {"steps": 15, "num_latents": 32768, "octree": 1024, "chunk": 8000}
 # 省記憶體：上游 README 說的方向（latent 少一半、網格 768、一次算少一點）。**還沒在真的顯卡上跑過**。
 # 顯示記憶體不到 REFINE_MIN_GB 的卡一開始就用；預設那一級顯示記憶體不足 → 背景程式重開一次、改用這一級
 REFINE_REDUCED = {"steps": 30, "num_latents": 16384, "octree": 768, "chunk": 2048}
@@ -1957,7 +1958,7 @@ def ultra_plan_md(meta):
         return why if meta.get("mode") in ("single", "text") else ""
     secs, n = ultra_typical()
     t = "約 %d 分鐘%s" % (max(1, round(secs / 60.0)), "（依你之前 %d 次）" % n if n >= 2 else
-                        "（RTX 3090 上量的 6 分半＋整理網格，第一次是估的）")
+                        "（RTX 3090 上量的，第一次是估的）")
     t += _cost_md(secs)
     _st, note = refine_settings()
     extra = ""
@@ -3677,7 +3678,7 @@ def submit_gengrave(gid, level, mm):
 
 TILES_ABOUT = ("照片放大、切成 %d 格，每一格跟模型上那一塊一起再精修一次，最後拼回一整件。字、商標、手、衣服這種小地方會更清楚。"
                "\n\n- 差最多的是全身人像（臉、眼鏡、項鍊、手）；東西本來就佔滿照片的，差不多，不用特地跑"
-               "\n- 要整張顯卡，時間大約是一般二次精修的兩倍\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
+               "\n- 要整張顯卡，約半小時\n- 還沒做過二次精修的，會先整件精修一次（那件也會留在作品庫）"
                "\n- 某一格跑掉（憑空長出東西）會換種子重做一次，還是不行就用原本的，不會壞掉整件" % tiles.CELLS)
 
 
@@ -3777,11 +3778,10 @@ def _tiles_work(job, prog):
 TILE_FACES = 800_000              # 每一格
 TILES_MAX = 1_500_000             # 拼好的一整件
 TILE_RETRY = 1
-# 一格：步數減半看不出差別、時間剩六成；點數（num_latents）減半的話，很密的細節（舞者腳上的網飾）會變亂，所以不減
-# （2026-12-25 在 RTX 3090 上比過真人的臉和舞者的腿）
+# 一格的步數跟整件一樣（15）；點數（num_latents）減半的話，很密的細節（舞者腳上的網飾）會變亂，所以不減
 # scale：切開的一格常常剛好頂到計算範圍的邊（腳底），那裡會破洞、旁邊憑空長出薄片；留 6 % 的邊就沒有了
 TILE_OVER = {"steps": 15, "scale": 0.94}
-TILE_COST = 0.65                  # 一格要花整件精修的幾倍時間（含切、對位、整理）
+TILE_COST = 1.2                   # 一格要花整件精修的幾倍時間（含切、對位、整理；實測四格約 23 分半）
 
 
 def tiles_make(gid, longest_mm=None, progress=None):
@@ -5076,7 +5076,7 @@ def _face_args(gid, meta, box, n, pct=None):
 
 def submit_ultra(gid, longest_mm, b_state=None, flat=False, flat_tap=None, flat_pct=None, face=False, face_box=None,
                  face_n=None, face_pct=None):
-    """單張分頁的「二次精修（超細）」：排一個工作就回來（約 7 分鐘，可以離開網頁）。
+    """單張分頁的「二次精修（超細）」：排一個工作就回來（約 5 分鐘，可以離開網頁）。
     face：勾了「臉多試幾次」→ 換成工作 uface；沒勾 → 跟以前完全一樣。"""
     meta = _ultra_check(gid)
     if face:
