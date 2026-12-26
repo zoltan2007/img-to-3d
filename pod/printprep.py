@@ -91,9 +91,12 @@ def is_manifold(m):
 def _clean(m):
     n0, v0 = len(m.faces), len(m.vertices)
     m.merge_vertices()
+    whole = m.copy() if m.is_watertight else None
     m.update_faces(m.nondegenerate_faces())
     m.update_faces(m.unique_faces())
     m.remove_unreferenced_vertices()
+    if whole is not None and not m.is_watertight:           # 本來是封閉的，刪掉太細的三角形反而開洞 → 不要刪
+        m = whole
     return m, {"faces_removed": n0 - len(m.faces), "vertices_merged": v0 - len(m.vertices)}
 
 

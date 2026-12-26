@@ -3740,7 +3740,13 @@ def _tiles_work(job, prog):
                 fine = trimesh.load(base + ".ply", force="mesh", process=False)
                 if len(fine.faces) > TILE_FACES:
                     fine = simplify(fine, TILE_FACES)
-                fine.apply_transform(tiles.fit(fine, p["mesh"]))
+                fine, extra = tiles.prune(p["mesh"], fine.apply_transform(tiles.fit(fine, p["mesh"])))
+                if extra:
+                    log("分格精修：%s刪掉 %d 塊憑空長出來的碎塊" % (name, extra))
+                try:
+                    headswap.solid(fine.vertices, fine.faces)
+                except headswap.SwapError:                  # 精修的輸出有時候有破洞（例如鞋底）：先補起來再看有沒有跑掉
+                    fine, _r = pp.repair(fine, faces_cap=TILE_FACES, log=log)
                 dr = tiles.drift(p["mesh"], fine, cam, p["cell"])
                 bad = max(float(dr.get("new") or 0), float(dr.get("lost") or 0)) > lim
                 if not bad:
@@ -3748,10 +3754,6 @@ def _tiles_work(job, prog):
                 log("分格精修：%s跑掉了（種子 %d，%s）" % (name, job["seed"] + t, dr))
             rows.append({"box": [round(x, 1) for x in p["box"]], "seed": job["seed"] + t, "drift": dr, "kept": not bad})
             if not bad:
-                try:
-                    headswap.solid(fine.vertices, fine.faces)
-                except headswap.SwapError:                  # 精修的輸出有時候有破洞
-                    fine, _r = pp.repair(fine, faces_cap=TILE_FACES, log=log)
                 p["fine"] = fine
             for ext in (".glb", ".png", ".ply"):
                 if os.path.exists(base + ext):
@@ -3761,7 +3763,7 @@ def _tiles_work(job, prog):
         stage(prog, 0.72, 4, "把每一格拼回去")
         t1 = time.time()
         try:
-            new, info = tiles.merge(whole, cam, parts, log)
+            new, info = tiles.merge(whole, cam, parts, log, TILES_MAX)
         except (tiles.TileError, headswap.SwapError) as e:
             raise gr.Error(str(e)) from None
         stages["merge"] = round(time.time() - t1, 2)
@@ -3778,7 +3780,7 @@ TILE_RETRY = 1
 # 一格：步數減半看不出差別、時間剩六成；點數（num_latents）減半的話，很密的細節（舞者腳上的網飾）會變亂，所以不減
 # （2026-12-25 在 RTX 3090 上比過真人的臉和舞者的腿）
 TILE_OVER = {"steps": 15}
-TILE_COST = 0.6                   # 一格要花整件精修的幾倍時間（含切、對位、整理）
+TILE_COST = 0.65                  # 一格要花整件精修的幾倍時間（含切、對位、整理）
 
 
 def tiles_make(gid, longest_mm=None, progress=None):
@@ -5579,9 +5581,9 @@ def _auto_input(job):
 
 
 def _job_input(job):
-    """這個工作用的照片（還在工作資料夾裡就用那份，不然用作品庫第一筆的 input.png）。"""
+    """這個工作用的照片（還沒做完用工作資料夾裡那份；做完了那份馬上會被刪，用作品庫第一筆的 input.png）。"""
     p = (job.get("args") or {}).get("image_path")
-    if isinstance(p, str) and os.path.exists(p):
+    if job.get("status") != "done" and isinstance(p, str) and os.path.exists(p):
         return p
     for gid in job.get("entries") or []:
         d = store.entry_dir(OUT_DIR, gid)

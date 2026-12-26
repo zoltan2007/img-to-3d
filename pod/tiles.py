@@ -23,6 +23,8 @@ OVER = 0.18             # 每一格往外多拿多少（格子邊長的幾分之
 BAND = 0.16             # 離切線這麼近（格子邊長的幾分之幾）開始推回原本的表面
 SNAP = 0.03             # 這麼近就完全貼上去
 MIN_COVER = 0.002       # 格子裡的主體不到整件的這麼多就不切
+TINY = 1e-5               # 小於最長邊的這個比例就當成沒有（100 mm 的模型：0.001 mm）
+LAP = 0.1                 # 相鄰兩格重疊幾個畫面格子：剛好切齊的話，中間會留一道零厚度的牆（切片會多印一道內壁）
 IRON = 60               # 切線旁邊撫平幾次
 REACH = 0.02            # 表面最多推多少（整件最長邊的幾分之幾）
 LOSS = 0.01             # 拼完掉下來的碎塊最多這麼多
@@ -220,7 +222,46 @@ def _sweep(solid, small=1e-3):
     return m, float(np.abs(vol[~keep]).sum() / np.abs(vol).sum()), int((~keep).sum())
 
 
-def merge(mesh, cam, tiles, log=print):
+def neat(solid, longest, cap=None):
+    """拼好的模型整理成存檔、讀檔、修補之後還是封閉的：先收掉布林運算留下的極細三角形（面數超過 cap 就再收多一點，
+    用 manifold 自己的簡化，不會破），清碎屑，再把剛好疊在一起的點沿著表面往裡面推開一點點（不然讀檔時會被黏起來）。"""
+    from scipy.spatial import cKDTree
+    tol = TINY * longest
+    s = solid.simplify(tol)
+    while cap and s.num_tri() > cap and tol < 1e-3 * longest:
+        tol *= 2
+        s = solid.simplify(tol)
+    m, lost, crumbs = _sweep(s)
+    v = np.asarray(m.vertices)
+    for _ in range(4):
+        _u, inv, cnt = np.unique(v.astype(np.float32), axis=0, return_inverse=True, return_counts=True)
+        near = cnt[np.ravel(inv)] > 1
+        near[cKDTree(v).query_pairs(0.1 * tol, output_type="ndarray").ravel()] = True
+        if not near.any():
+            break
+        v = v - near[:, None] * tol * np.asarray(trimesh.Trimesh(v, m.faces, process=False).vertex_normals)
+    return trimesh.Trimesh(v, m.faces, process=False), lost, crumbs
+
+
+def prune(part, fine):
+    """刪掉憑空長出來、跟身體沒有連在一起的碎塊（整塊大多離原本的表面很遠）。回傳 (網格, 刪掉幾塊)。"""
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    m = trimesh.Trimesh(fine.vertices, fine.faces, process=True)
+    e = np.asarray(m.edges_unique)
+    n, lab = connected_components(sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), (len(m.vertices),) * 2), directed=False)
+    if n < 2:
+        return m, 0
+    d = cKDTree(trimesh.sample.sample_surface(part, 200_000, seed=0)[0]).query(m.vertices, workers=-1)[0] / float(part.extents.max())
+    far = np.bincount(lab, d > scoring.DRIFT_FAR, n) / np.maximum(np.bincount(lab, minlength=n), 1)
+    bad = far > 0.3
+    bad[np.argmax(np.bincount(lab, minlength=n))] = False           # 最大的那塊一定留
+    m.update_faces(~bad[lab[m.faces[:, 0]]])
+    m.remove_unreferenced_vertices()
+    return m, int(bad.sum())
+
+
+def merge(mesh, cam, tiles, log=print, cap=None):
     """tiles：cut() 的結果，每一格多一個 "fine"：精修過、對回模型座標、封閉的網格（沒有 → 那一格用原本的）。回傳 (新網格, info)。"""
     from scipy.spatial import cKDTree
     longest = float(mesh.extents.max())
@@ -234,6 +275,7 @@ def merge(mesh, cam, tiles, log=print):
     out, used = None, 0
     for t in tiles:
         c = [float(np.clip(x, -far, far)) for x in t["cell"]]
+        lap = [c[0] - LAP, c[1] - LAP, c[2] + LAP, c[3] + LAP]
         solid = body
         if t.get("fine") is not None:
             m = trimesh.Trimesh(t["fine"].vertices, t["fine"].faces, process=True)
@@ -244,11 +286,11 @@ def merge(mesh, cam, tiles, log=print):
                 used += 1
             except headswap.SwapError as e:
                 log("分格精修：有一格拼不回去（%s），用原本的" % e)
-        part = solid ^ prism(cam, c, z)
+        part = solid ^ prism(cam, lap, z)
         out = part if out is None else out + part
     if not used:
         raise TileError("每一格都拼不回去。")
-    new, lost, crumbs = _sweep(out)
+    new, lost, crumbs = neat(out, longest, cap)
     if lost > LOSS:
         raise TileError("拼回去之後散成好幾塊，所以沒有用分格的結果。")
     info = {"tiles": len(tiles), "used": used, "faces": len(new.faces), "crumbs": crumbs, "lost_pct": round(100 * lost, 3),

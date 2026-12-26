@@ -6502,8 +6502,10 @@ def test_tiles_cut_and_merge():
         p["fine"] = moved
     out, info = tiles.merge(m, cam, parts, lambda *_a: None)
     assert out.is_watertight and info["used"] == 4 and abs(info["volume"] - 1) < 0.01 and info["lost_pct"] < 0.1, info
+    s = np.asarray(trimesh.sample.sample_surface(out, 200_000, seed=0)[0])
+    assert not ((np.abs(s[:, 2]) < 0.23) & (np.abs(s[:, 0]) < 0.9) & (np.abs(s[:, 1]) < 1.2)).any(), "兩格中間留了一道牆"
     assert len(out.split(only_watertight=False)) == 1
-    v = np.asarray(out.vertices)
+    v = np.asarray(trimesh.sample.sample_surface(out, 200_000, seed=0)[0])
     v = v[(v[:, 2] > 0.2) & (np.abs(v[:, 0]) < 0.9) & (np.abs(v[:, 1]) < 1.2)]
     q = cam(v)
     d = np.full(len(v), np.inf)                             # 離自己那一格的切線多遠
@@ -6525,6 +6527,12 @@ def test_tiles_cut_and_merge():
         at = tiles._unproject(cam, [xy], 0.0)[0] * [1, 1, 0] + [0, 0, 0.6]
         both = trimesh.util.concatenate([p["mesh"], trimesh.Trimesh(ball.vertices * (1 if bad else 0.4) + at, ball.faces)])
         assert (tiles.drift(p["mesh"], both, cam, p["cell"])["new"] > 0.003) == bad, (where, tiles.drift(p["mesh"], both, cam, p["cell"]))
+    p = parts[0]                                             # 飄在旁邊的碎塊刪掉、身體一個面都不少
+    clean, dropped = tiles.prune(p["mesh"], p["mesh"])
+    chip = trimesh.creation.icosphere(2, 0.05)
+    chip.apply_translation(p["mesh"].bounds[1] + 0.4)
+    got, extra = tiles.prune(p["mesh"], trimesh.util.concatenate([p["mesh"], chip]))
+    assert dropped == 0 and extra == 1 and len(got.faces) == len(clean.faces), (dropped, extra, len(got.faces), len(clean.faces))
     del parts[0]["fine"]
     out, info = tiles.merge(m, cam, parts, lambda *_a: None)
     assert out.is_watertight and info["used"] == 3
@@ -6533,6 +6541,35 @@ def test_tiles_cut_and_merge():
         raise AssertionError("要擋")
     except tiles.TileError as e:
         assert "疊合" in str(e)
+
+
+def test_closed_mesh_stays_closed():
+    """第十二輪（實機抓到）：本來封閉的網格，「修補」刪掉極細的三角形反而開洞；拼好的模型有疊在一起的點，讀檔就不封閉。"""
+    import manifold3d as m3
+    import printprep as pp
+    import tiles
+    import trimesh
+    box = trimesh.creation.box((1, 1, 1))
+    v, f = np.vstack([box.vertices, [0, 0, 0]]), box.faces.copy()
+    a, b, c = f[0]                                          # 一條邊上多一個點 → 一個面積 0 的三角形，拿掉就是一個洞
+    v[-1] = (v[a] + v[b]) / 2
+    k = len(v) - 1
+    thin = trimesh.Trimesh(v, np.vstack([f[1:], [a, k, c], [k, b, c], [a, b, k]]), process=False)
+    assert thin.is_watertight and not thin.nondegenerate_faces().all()
+    assert pp._clean(thin.copy())[0].is_watertight, "後面的步驟在面數多的時候會跳過，這一步就不能弄破"
+    out, info = pp.repair(thin, voxel_fallback=False, log=lambda *_a: None)
+    assert out.is_watertight and abs(out.volume - 1) < 1e-6 and info["watertight_after"], info
+    # 兩塊只碰到一條邊：讀檔把點黏起來之後，那條邊有四個面
+    one = m3.Manifold.cube([1.0, 1.0, 1.0])
+    two = one + one.translate([1.0, 1.0, 0.0])
+    m = trimesh.Trimesh(np.asarray(two.to_mesh().vert_properties)[:, :3], two.to_mesh().tri_verts, process=True)
+    assert not m.is_watertight
+    n, lost, _c = tiles.neat(two, 2.0)
+    again = trimesh.Trimesh(np.asarray(n.vertices, np.float32), n.faces, process=True)
+    assert again.is_watertight and lost == 0 and abs(again.volume - 2) < 1e-3, again.volume
+    ball = m3.Manifold.sphere(1.0, 200)                     # 面數太多：收到上限以下，還是封閉
+    n, _l, _c = tiles.neat(ball, 2.0, cap=ball.num_tri() // 2)
+    assert len(n.faces) <= ball.num_tri() // 2 and n.is_watertight and abs(n.volume - ball.volume()) < 0.01 * n.volume
 
 
 def test_tiles_app_and_jobs():
@@ -6553,6 +6590,7 @@ def test_tiles_app_and_jobs():
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
         assert j["kind"] == "tiles" and j["status"] == "done", j.get("error")
         nid = app.render_single()[10]
+        assert nid == j["entries"][-1], (nid, _meta(app, j["entries"][-1])["ultra"])
         n = _meta(app, nid)
         t = n["ultra"]["tiles"]
         assert t["tiles"] == 4 and t["used"] == 4 and len(t["rows"]) == 4 and n["ultra"]["verdict"] == "better", n["ultra"]
