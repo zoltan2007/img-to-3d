@@ -6617,19 +6617,24 @@ def test_tiles_app_and_jobs():
         assert r.returncode == 1 and "已經分格" in r.stdout, (r.stdout[-500:], r.stderr[-500:])
         count = len(store.list_entries(app.OUT_DIR))
         sd = n["ultra"]["seed"]
-        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(sd))      # 第一個種子跑掉 → 每一格都換種子
-        app.submit_gtiles(mid, 100)
-        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
-        t = _meta(app, j["entries"][0])["ultra"]["tiles"]
-        again = [x["seed"] == sd + 1 for x in t["rows"]]             # 東西長在格子外圍（會切掉）的不用重做
-        assert j["status"] == "done" and t["used"] == 4 and any(again), (j.get("error"), t)
-        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS="%d,%d" % (sd, sd + 1))
-        app.submit_gtiles(mid, 100)                                 # 兩個種子都跑掉 → 那幾格用原本的
-        j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
-        t = _meta(app, j["entries"][0])["ultra"]["tiles"]
-        assert j["status"] == "done" and [not x["kept"] for x in t["rows"]] == again and t["used"] == 4 - sum(again), t
-        count += 2
+        _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=str(sd))      # 飄在旁邊的碎塊：刪掉就好，不用重做
+
+        def again():
+            app.submit_gtiles(mid, 100)
+            j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
+            assert j["status"] == "done", j.get("error")
+            t = _meta(app, j["entries"][0])["ultra"]["tiles"]
+            return [x["seed"] - sd for x in t["rows"]], [x["kept"] for x in t["rows"]], t["used"]
+        assert again() == ([0] * 4, [True] * 4, 4)
         _worker_env(app, IMG3D_FAKE_REFINE_BLOB_SEEDS=None)
+        calls = []
+
+        def bad_at(*which):                                         # 第幾次檢查說「跑掉了」
+            del calls[:]
+            app.tiles.drift = lambda *_a: calls.append(1) or {"new": float(len(calls) in which), "lost": 0.0, "max": 0.0}
+        bad_at(1, 3, 4)                                             # 第 1 格換種子就好了；第 2 格兩次都不行 → 用原本的
+        assert again() == ([1, 1, 0, 0], [True, False, True, True], 3)
+        count += 2
         app.tiles.drift = lambda *_a, **_k: {"new": 1.0, "lost": 0.0, "max": 1.0}
         app.submit_gtiles(mid, 100)
         j = app.JOBS.wait(app.JOBS.list()[0]["id"], 300)
